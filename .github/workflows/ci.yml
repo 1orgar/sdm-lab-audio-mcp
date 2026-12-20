@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS 15 (Swift Tap + DSP + MCP)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --python 3.12 --extra dev
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests examples
+
+      - name: Build & smoke-test native Swift CoreAudio tap helper
+        run: |
+          mkdir -p native/.build
+          swiftc -O native/macos_coreaudio_tap.swift \
+            -framework CoreAudio -framework AudioToolbox -framework Foundation \
+            -o native/.build/macos_coreaudio_tap
+          ./native/.build/macos_coreaudio_tap list
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+      - name: Run offline DSP verification example
+        run: uv run python examples/03_dsp_verification_suite.py
+
+      - name: Verify MCP stdio handshake (29 tools)
+        run: |
+          .venv/bin/python -c "
+          import json, subprocess
+          p = subprocess.Popen(['.venv/bin/sdm-lab-audio-mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+          p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'ci','version':'1'}}})+'\n')
+          p.stdin.flush()
+          assert 'result' in json.loads(p.stdout.readline())
+          p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n')
+          p.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})+'\n')
+          p.stdin.flush()
+          tools = [t['name'] for t in json.loads(p.stdout.readline())['result']['tools']]
+          print(f'Verified {len(tools)} MCP tools')
+          assert len(tools) == 29
+          p.terminate(); p.wait(timeout=5)
+          "
+
+  linux-build:
+    name: Linux (DSP Core + Package Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --python 3.12 --extra dev
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests examples
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+      - name: Build Python wheel & sdist
+        run: uv build
+
+      - name: Upload Python distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+          retention-days: 14

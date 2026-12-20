@@ -1,7 +1,8 @@
 # SDM Lab Audio MCP (`sdm-lab-audio-mcp`)
 
 [![Website](https://img.shields.io/badge/website-sdm--lab.org-0b7285)](https://sdm-lab.org)
-[![Release](https://img.shields.io/badge/release-v0.3.0-2f9e44)](https://github.com/1orgar/sdm-lab-audio-mcp/releases/tag/v0.3.0)
+[![CI](https://github.com/1orgar/sdm-lab-audio-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/1orgar/sdm-lab-audio-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v0.3.1-2f9e44)](https://github.com/1orgar/sdm-lab-audio-mcp/releases/tag/v0.3.1)
 
 Part of **[SDM Lab](https://sdm-lab.org)** — a universal **Model Context Protocol (MCP)** server for automated audio & DSP testing, multi-point signal-chain probing, and high-dynamic-range visualization on macOS.
 

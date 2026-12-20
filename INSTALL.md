@@ -23,12 +23,24 @@ This guide walks through installing **`sdm-lab-audio-mcp`** ([sdm-lab.org](https
 
 ## 2. Install the Project
 
+### From Source (Recommended for Development)
+
 ```bash
 git clone git@github.com:1orgar/sdm-lab-audio-mcp.git
 cd sdm-lab-audio-mcp
 
 # Create .venv (Python 3.12) and install runtime + dev dependencies
 uv sync --python 3.12 --extra dev
+```
+
+### From GitHub Release Artifacts (Wheel + Optional Prebuilt macOS Tap Helper)
+
+Each tagged release (`v*`) publishes a self-contained Python wheel (`.whl`, bundling `macos_coreaudio_tap.swift` and `profiles.example.json`), source tarball (`.tar.gz`), a prebuilt `macos-arm64` CoreAudio tap helper (`*-macos-arm64-tap-helper.tar.gz`), and `SHA256SUMS.txt` on the [Releases page](https://github.com/1orgar/sdm-lab-audio-mcp/releases):
+
+```bash
+uv pip install https://github.com/1orgar/sdm-lab-audio-mcp/releases/latest/download/sdm_lab_audio_mcp-0.3.1-py3-none-any.whl
+# Optional: point to the prebuilt tap helper binary (otherwise compiled on first use into ~/.cache/sdm-lab-audio-mcp/)
+export SDM_LAB_TAP_HELPER_BIN=/path/to/macos_coreaudio_tap
 ```
 
 Verify the installation, native Swift CoreAudio helper build, and test suite:

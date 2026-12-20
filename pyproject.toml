@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sdm-lab-audio-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "Universal macOS MCP server for multi-probe DSP & audio-chain testing (CoreAudio taps, DSP pipes/files, virtual interfaces, DAC/ADC) with high-dynamic-range spectrograms."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,6 +33,10 @@ sdm-lab-audio-mcp = "sdm_lab_audio_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sdm_lab_audio_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"native/macos_coreaudio_tap.swift" = "sdm_lab_audio_mcp/_bundled/macos_coreaudio_tap.swift"
+"config/profiles.example.json" = "sdm_lab_audio_mcp/_bundled/profiles.example.json"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

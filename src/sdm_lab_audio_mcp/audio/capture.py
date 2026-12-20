@@ -40,6 +40,7 @@ def default_profiles_path() -> Path:
         Path.cwd() / "config" / "profiles.json",
         Path.cwd() / "config" / "profiles.example.json",
         here.parents[3] / "config" / "profiles.example.json",
+        here.parents[1] / "_bundled" / "profiles.example.json",
     ]
     for cand in candidates:
         if cand.exists():

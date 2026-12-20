@@ -1,0 +1,87 @@
+name: Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (e.g. v0.3.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build & Attach Release Artifacts (macOS arm64 + Python Wheel)
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "name=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --python 3.12 --extra dev
+
+      - name: Quality gate (Ruff + Pytest)
+        run: |
+          uv run ruff check src tests examples
+          uv run pytest -v
+
+      - name: Build Python wheel & source tarball
+        run: |
+          rm -rf dist
+          uv build
+
+      - name: Build native macOS arm64 CoreAudio tap helper
+        run: |
+          mkdir -p native/.build
+          swiftc -O native/macos_coreaudio_tap.swift \
+            -framework CoreAudio -framework AudioToolbox -framework Foundation \
+            -o native/.build/macos_coreaudio_tap
+          tar -czf "dist/sdm-lab-audio-mcp-${{ steps.tag.outputs.name }}-macos-arm64-tap-helper.tar.gz" \
+            -C native/.build macos_coreaudio_tap
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          shasum -a 256 *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.tag.outputs.name }}
+          path: dist/*
+
+      - name: Publish or update GitHub Release with artifacts
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "${TAG} — SDM Lab Audio MCP" \
+              --generate-notes
+          fi

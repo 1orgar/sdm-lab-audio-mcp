@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import signal
 import subprocess
@@ -17,6 +18,7 @@ def _locate_swift_source() -> Path:
     here = Path(__file__).resolve()
     candidates = [
         here.parents[3] / "native" / "macos_coreaudio_tap.swift",
+        here.parents[1] / "_bundled" / "macos_coreaudio_tap.swift",
         Path.cwd() / "native" / "macos_coreaudio_tap.swift",
     ]
     for cand in candidates:
@@ -26,15 +28,24 @@ def _locate_swift_source() -> Path:
 
 
 def ensure_tap_helper_binary(force_rebuild: bool = False) -> Path:
-    """Ensure the native Swift CoreAudio Tap helper binary is compiled and up to date."""
+    """Ensure the native Swift CoreAudio Tap helper binary is available and up to date."""
     if platform.system() != "Darwin":
         raise RuntimeError("CoreAudio Process/Device Tap is only supported on macOS 14.2+.")
+
+    env_bin = os.environ.get("SDM_LAB_TAP_HELPER_BIN")
+    if env_bin and not force_rebuild:
+        p_env = Path(env_bin).expanduser()
+        if p_env.exists():
+            return p_env
 
     src = _locate_swift_source()
     if not src.exists():
         raise FileNotFoundError(f"Native CoreAudio tap helper source not found: {src}")
 
-    build_dir = src.parent / ".build"
+    if src.parent.name == "_bundled":
+        build_dir = Path.home() / ".cache" / "sdm-lab-audio-mcp"
+    else:
+        build_dir = src.parent / ".build"
     binary = build_dir / "macos_coreaudio_tap"
 
     needs_build = (
