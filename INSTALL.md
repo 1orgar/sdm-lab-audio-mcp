@@ -1,6 +1,6 @@
 # Installation & Setup Guide
 
-This guide walks through installing **`sdm-lab-audio-mcp`** on macOS, configuring native CoreAudio taps, virtual loopbacks, E1DA Cosmos ADC hardware, POSIX Shared Memory DSP taps, and connecting the server to MCP clients (Antigravity, Claude Desktop, or custom stdio hosts).
+This guide walks through installing **`sdm-lab-audio-mcp`** ([sdm-lab.org](https://sdm-lab.org)) on macOS, configuring native CoreAudio taps, virtual loopbacks, E1DA Cosmos ADC hardware, POSIX Shared Memory DSP taps, and connecting the server to MCP clients (Antigravity, Claude Desktop, or custom stdio hosts).
 
 ---
 

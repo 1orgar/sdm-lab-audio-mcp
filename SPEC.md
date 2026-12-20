@@ -1,6 +1,6 @@
 # SDM Lab Audio MCP — Technical Specification (`v0.3.0`)
 
-`sdm-lab-audio-mcp` is a standalone macOS Model Context Protocol (MCP) server for automated audio & DSP pipeline verification across software loopback, native CoreAudio taps, internal DSP shared-memory/pipe/file taps, and high-resolution Hardware-in-the-Loop ADCs (`E1DA Cosmos ADC` / `ADCiso` / `ADC DM`).
+`sdm-lab-audio-mcp` ([sdm-lab.org](https://sdm-lab.org)) is a standalone macOS Model Context Protocol (MCP) server for automated audio & DSP pipeline verification across software loopback, native CoreAudio taps, internal DSP shared-memory/pipe/file taps, and high-resolution Hardware-in-the-Loop ADCs (`E1DA Cosmos ADC` / `ADCiso` / `ADC DM`).
 
 ---
 

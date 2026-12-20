@@ -1,6 +1,9 @@
 # SDM Lab Audio MCP (`sdm-lab-audio-mcp`)
 
-A universal **Model Context Protocol (MCP)** server for automated audio & DSP testing, multi-point signal-chain probing, and high-dynamic-range visualization on macOS.
+[![Website](https://img.shields.io/badge/website-sdm--lab.org-0b7285)](https://sdm-lab.org)
+[![Release](https://img.shields.io/badge/release-v0.3.0-2f9e44)](https://github.com/1orgar/sdm-lab-audio-mcp/releases/tag/v0.3.0)
+
+Part of **[SDM Lab](https://sdm-lab.org)** — a universal **Model Context Protocol (MCP)** server for automated audio & DSP testing, multi-point signal-chain probing, and high-dynamic-range visualization on macOS.
 
 Built for software-in-the-loop (SiL), hardware-in-the-loop (HiL), and live playback testing across arbitrary audio pipelines (`44.1 kHz .. 768 kHz`, `DoP 0x05/0xFA`, `DSD64..DSD512`, `Exclusive Hog Mode`, `BlackHole`, and `E1DA Cosmos ADC`).
 
@@ -132,6 +135,7 @@ uv run sdm-lab-audio-mcp
 
 ## Documentation & Testing
 
+- [SDM Lab Website](https://sdm-lab.org) — Project home & audio DSP lab documentation.
 - [INSTALL.md](./INSTALL.md) — Step-by-step installation, macOS permissions, hardware setup, and POSIX SHM C/Swift header specification.
 - [SPEC.md](./SPEC.md) — Full architectural specification, `LabResponse` contract, and DSP methodology.
 - [examples/README.md](./examples/README.md) — Offline runnable workflow scripts and visual gallery.
