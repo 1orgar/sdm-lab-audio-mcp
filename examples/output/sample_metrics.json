@@ -1,0 +1,30 @@
+{
+  "thd_metrics_sample": {
+    "fundamental_hz": 997.0,
+    "fundamental_dbfs": -1.0,
+    "thd_db": -64.22,
+    "thd_n_db": -63.43,
+    "snr_db": 71.24,
+    "sinad_db": 63.43,
+    "enob": 10.24,
+    "oob_noise_dbfs": -46.9
+  },
+  "frequency_response_checkpoints": {
+    "20": 0.003,
+    "100": 0.001,
+    "1000": -0.0,
+    "10000": -0.001,
+    "20000": -0.214,
+    "24000": -0.963,
+    "40000": -15.467,
+    "80000": -70.064
+  },
+  "frequency_response_f_minus_3db_hz": 27987.3,
+  "glitch_microglitch_summary": {
+    "clicks_and_impulses": 1,
+    "phase_discontinuities": 2,
+    "dc_plateau_jumps": 0,
+    "mute_dropouts": 0,
+    "hard_clip_events": 1
+  }
+}

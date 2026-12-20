@@ -1,0 +1,229 @@
+"""Best-effort macOS CoreAudio & Music.app state watcher for live track sessions."""
+
+from __future__ import annotations
+
+import platform
+import subprocess
+import threading
+import time
+
+from sdm_lab_audio_mcp.audio.devices import query_device_nominal_sr
+from sdm_lab_audio_mcp.models import CoreAudioEvent, MusicAppState
+
+_MUSIC_APPLESCRIPT = """
+if application "Music" is running then
+    tell application "Music"
+        set pState to (player state as string)
+        if pState is "playing" or pState is "paused" then
+            set tName to name of current track
+            set tArtist to artist of current track
+            set tAlbum to album of current track
+            set pPos to player position
+            set tDur to duration of current track
+            return "RUNNING|" & pState & "|" & tName & "|" & tArtist & "|" & tAlbum & "|" & pPos & "|" & tDur
+        else
+            return "RUNNING|" & pState & "|||||"
+        end if
+    end tell
+else
+    return "NOT_RUNNING"
+end if
+""".strip()
+
+
+def _safe_float(val: str) -> float | None:
+    try:
+        return float(val.replace(",", "."))
+    except Exception:
+        return None
+
+
+def poll_music_app_state(timeout_s: float = 1.0) -> MusicAppState:
+    """Query macOS Music.app without launching it. Gracefully degrades if unavailable."""
+    if platform.system() != "Darwin":
+        return MusicAppState(available=False, running=False, error="Non-macOS host")
+
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", _MUSIC_APPLESCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except FileNotFoundError:
+        return MusicAppState(available=False, running=False, error="osascript not found")
+    except subprocess.TimeoutExpired:
+        return MusicAppState(available=True, running=False, error="osascript timed out")
+    except Exception as exc:
+        return MusicAppState(available=False, running=False, error=str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip() or f"osascript exit {proc.returncode}"
+        return MusicAppState(available=False, running=False, error=err)
+
+    line = (proc.stdout or "").strip()
+    if line == "NOT_RUNNING" or not line:
+        return MusicAppState(available=True, running=False, player_state="stopped")
+
+    parts = line.split("|")
+    if len(parts) < 2 or parts[0] != "RUNNING":
+        return MusicAppState(available=True, running=False, error=f"Unexpected output: {line}")
+
+    return MusicAppState(
+        available=True,
+        running=True,
+        player_state=parts[1] or None,
+        track_name=parts[2] if len(parts) > 2 and parts[2] else None,
+        artist=parts[3] if len(parts) > 3 and parts[3] else None,
+        album=parts[4] if len(parts) > 4 and parts[4] else None,
+        position_s=_safe_float(parts[5]) if len(parts) > 5 and parts[5] else None,
+        duration_s=_safe_float(parts[6]) if len(parts) > 6 and parts[6] else None,
+    )
+
+
+class CoreAudioWatcher:
+    """Background poller tracking CoreAudio sample-rate switches and Music.app track transitions."""
+
+    def __init__(
+        self,
+        device_spec: str | int | None = None,
+        poll_interval_s: float = 0.5,
+        watch_music_app: bool = True,
+    ) -> None:
+        self.device_spec = device_spec
+        self.poll_interval_s = max(0.15, float(poll_interval_s))
+        self.watch_music_app = watch_music_app
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0: float = 0.0
+
+        self._events: list[CoreAudioEvent] = []
+        self._last_sr: float | None = None
+        self._last_music: MusicAppState | None = None
+        self._last_poll_t: float | None = None
+
+    @property
+    def events(self) -> list[CoreAudioEvent]:
+        with self._lock:
+            return list(self._events)
+
+    @property
+    def last_sample_rate(self) -> float | None:
+        with self._lock:
+            return self._last_sr
+
+    @property
+    def last_music_state(self) -> MusicAppState | None:
+        with self._lock:
+            return self._last_music
+
+    def _emit(self, event: CoreAudioEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+
+    def poll_once(self, elapsed_s: float | None = None) -> tuple[float | None, MusicAppState | None]:
+        """Execute a single poll tick and emit transition events if state changed."""
+        now = time.monotonic()
+        ts = elapsed_s if elapsed_s is not None else (now - self._t0 if self._t0 > 0 else 0.0)
+
+        sr = query_device_nominal_sr(self.device_spec, direction="input")
+        music = poll_music_app_state() if self.watch_music_app else None
+
+        with self._lock:
+            prev_sr = self._last_sr
+            prev_music = self._last_music
+            prev_t = self._last_poll_t
+            self._last_sr = sr if sr is not None else prev_sr
+            self._last_music = music
+            self._last_poll_t = now
+
+        if sr is not None and prev_sr is not None and abs(sr - prev_sr) > 1.0:
+            self._emit(
+                CoreAudioEvent(
+                    timestamp_s=round(ts, 4),
+                    event_type="sample_rate_changed",
+                    old_value=prev_sr,
+                    new_value=sr,
+                    details=f"CoreAudio nominal sample rate switched {prev_sr:.0f} -> {sr:.0f} Hz",
+                )
+            )
+
+        if music is not None and prev_music is not None and music.available:
+            prev_track = f"{prev_music.artist or ''} - {prev_music.track_name or ''}".strip(" -")
+            cur_track = f"{music.artist or ''} - {music.track_name or ''}".strip(" -")
+            if cur_track and prev_track and cur_track != prev_track:
+                self._emit(
+                    CoreAudioEvent(
+                        timestamp_s=round(ts, 4),
+                        event_type="track_changed",
+                        old_value=prev_track,
+                        new_value=cur_track,
+                        details=f"Music.app track changed: '{prev_track}' -> '{cur_track}'",
+                    )
+                )
+            elif music.player_state != prev_music.player_state and music.player_state is not None:
+                self._emit(
+                    CoreAudioEvent(
+                        timestamp_s=round(ts, 4),
+                        event_type="player_state_changed",
+                        old_value=prev_music.player_state,
+                        new_value=music.player_state,
+                        details=f"Music.app player state: {prev_music.player_state} -> {music.player_state}",
+                    )
+                )
+            elif (
+                music.player_state == "playing"
+                and prev_music.player_state == "playing"
+                and music.position_s is not None
+                and prev_music.position_s is not None
+                and prev_t is not None
+                and cur_track == prev_track
+            ):
+                dt = now - prev_t
+                expected_pos = prev_music.position_s + dt
+                if abs(music.position_s - expected_pos) > max(2.0, dt * 2.0):
+                    self._emit(
+                        CoreAudioEvent(
+                            timestamp_s=round(ts, 4),
+                            event_type="position_jump",
+                            old_value=round(prev_music.position_s, 2),
+                            new_value=round(music.position_s, 2),
+                            details=(
+                                f"Music.app position discontinuity: expected ~{expected_pos:.1f}s, "
+                                f"observed {music.position_s:.1f}s"
+                            ),
+                        )
+                    )
+
+        return sr, music
+
+    def start(self, t0_monotonic: float | None = None) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._t0 = t0_monotonic if t0_monotonic is not None else time.monotonic()
+        # Take initial baseline snapshot synchronously
+        self.poll_once(elapsed_s=0.0)
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="sdm-coreaudio-watcher",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(self.poll_interval_s):
+            try:
+                self.poll_once()
+            except Exception:
+                continue
+
+    def stop(self) -> list[CoreAudioEvent]:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        return self.events

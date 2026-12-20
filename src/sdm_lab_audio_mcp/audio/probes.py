@@ -1,0 +1,1039 @@
+"""Universal multi-probe capture engine for arbitrary macOS audio-chain tap points.
+
+Supports attaching named probes at any stage of an audio pipeline:
+- CoreAudio input / loopback devices (BlackHole, audio interfaces)
+- Hardware ADCs (E1DA Cosmos ADC / ADCiso / ADC DM)
+- macOS 14.2+/15+ CoreAudio Process / Device / Global Taps (with clock anchor & capture-multi alignment)
+- Internal DSP chain stage pipes (Named FIFO, Unix domain socket, UDP raw PCM/DoP/DSD stream)
+- Internal DSP chain stage lock-free POSIX Shared Memory ring (dsp_tap_shm: shm:///sdm_probe_<name>)
+- Internal DSP chain stage files (WAV/FLAC with DoP auto-detect, .dsf, .dff, .npy, raw .f32/.f64/.s32/.s16/dsd_u32)
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import socket
+import struct
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from multiprocessing import shared_memory
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+
+from sdm_lab_audio_mcp.audio.coreaudio_watch import CoreAudioWatcher
+from sdm_lab_audio_mcp.audio.devices import _import_sounddevice, resolve_device_id
+from sdm_lab_audio_mcp.audio.dsd import (
+    decode_dsd_u32,
+    detect_and_unpack_dop_int32,
+    read_dff,
+    read_dsf,
+)
+from sdm_lab_audio_mcp.audio.macos_tap import (
+    CoreAudioTapRecorder,
+    capture_coreaudio_tap,
+    capture_coreaudio_taps_multi,
+)
+from sdm_lab_audio_mcp.dsp.windowing import ensure_2d
+from sdm_lab_audio_mcp.models import (
+    CoreAudioEvent,
+    ProbeConfig,
+    SessionInfo,
+    utc_now_iso,
+)
+
+RAW_DTYPE_MAP: dict[str, tuple[np.dtype[Any], float]] = {
+    "float32": (np.dtype("<f4"), 1.0),
+    "f32": (np.dtype("<f4"), 1.0),
+    "float64": (np.dtype("<f8"), 1.0),
+    "f64": (np.dtype("<f8"), 1.0),
+    "int32": (np.dtype("<i4"), float(2**31)),
+    "s32": (np.dtype("<i4"), float(2**31)),
+    "int16": (np.dtype("<i2"), float(2**15)),
+    "s16": (np.dtype("<i2"), float(2**15)),
+}
+
+# Lock-Free POSIX SHM Ring Buffer 64-byte header contract:
+#   magic (uint32 = 0x53444D50 'SDMP')
+#   version (uint32 = 1)
+#   sample_rate (uint32)
+#   channels (uint16)
+#   dtype_code (uint16: 1=f32, 2=f64, 3=s32, 4=dop32, 5=dsd_u32)
+#   capacity_frames (uint64)
+#   write_frame_cursor (uint64)
+#   stream_generation (uint64)
+#   reserved (24 bytes) -> total 64 bytes
+SHM_MAGIC = 0x53444D50
+SHM_VERSION = 1
+SHM_HEADER_STRUCT = struct.Struct("<IIIHHQQQ24x")
+assert SHM_HEADER_STRUCT.size == 64
+
+SHM_DTYPE_CODE_TO_NAME: dict[int, str] = {
+    1: "float32",
+    2: "float64",
+    3: "int32",
+    4: "dop32",
+    5: "dsd_u32_be",
+}
+SHM_NAME_TO_DTYPE_CODE: dict[str, int] = {
+    "float32": 1,
+    "f32": 1,
+    "float64": 2,
+    "f64": 2,
+    "int32": 3,
+    "s32": 3,
+    "dop32": 4,
+    "dsd_u32": 5,
+    "dsd_u32_be": 5,
+    "dsd_u32_le": 5,
+}
+
+COREAUDIO_TAP_TYPES = frozenset(
+    {"coreaudio_process_tap", "coreaudio_device_tap", "coreaudio_global_tap"}
+)
+
+
+def _normalize_shm_name(endpoint: str) -> str:
+    ep = endpoint.strip()
+    if ep.startswith("shm://"):
+        ep = ep[len("shm://") :]
+    return ep.lstrip("/")
+
+
+def _frame_bytes_for_dtype(dtype_name: str, channels: int) -> int:
+    key = dtype_name.lower().strip()
+    if key in ("dop32", "dsd_u32", "dsd_u32_be", "dsd_u32_le"):
+        return 4 * max(1, channels)
+    if key in RAW_DTYPE_MAP:
+        return RAW_DTYPE_MAP[key][0].itemsize * max(1, channels)
+    raise ValueError(f"Unsupported dtype '{dtype_name}'.")
+
+
+def _decode_raw_stream(
+    buf: bytes,
+    channels: int,
+    dtype_name: str,
+    sample_rate: int,
+) -> tuple[np.ndarray, int, str]:
+    """Decode raw PCM / DoP / DSD_U32 byte stream -> (float64 2D array, effective_sr, encoding)."""
+    key = dtype_name.lower().strip()
+    ch = max(1, int(channels))
+
+    if key in ("dsd_u32", "dsd_u32_be"):
+        return decode_dsd_u32(buf, channels=ch, byteorder="big"), int(sample_rate), "dsd_u32_be"
+    if key == "dsd_u32_le":
+        return decode_dsd_u32(buf, channels=ch, byteorder="little"), int(sample_rate), "dsd_u32_le"
+
+    if key in ("int32", "s32", "dop32"):
+        frame_bytes = 4 * ch
+        usable = (len(buf) // frame_bytes) * frame_bytes
+        if usable == 0:
+            return np.zeros((0, ch), dtype=np.float64), int(sample_rate), "pcm"
+        i32 = np.frombuffer(buf[:usable], dtype="<i4").reshape(-1, ch)
+        samples, eff_sr, is_dop = detect_and_unpack_dop_int32(i32, int(sample_rate))
+        if is_dop:
+            return ensure_2d(samples), eff_sr, "dop"
+        return ensure_2d(samples), int(sample_rate), "pcm"
+
+    if key not in RAW_DTYPE_MAP:
+        raise ValueError(
+            f"Unsupported raw dtype '{dtype_name}'. "
+            "Use float32, float64, int32, int16, dop32, dsd_u32_be, or dsd_u32_le."
+        )
+    dt, scale = RAW_DTYPE_MAP[key]
+    frame_bytes = dt.itemsize * ch
+    usable = (len(buf) // frame_bytes) * frame_bytes
+    if usable == 0:
+        return np.zeros((0, ch), dtype=np.float64), int(sample_rate), "pcm"
+    arr = np.frombuffer(buf[:usable], dtype=dt).astype(np.float64) / scale
+    return arr.reshape(-1, ch), int(sample_rate), "pcm"
+
+
+class ShmRingWriter:
+    """Reference POSIX Shared Memory Ring writer matching the 64-byte SDMP v1 contract."""
+
+    def __init__(
+        self,
+        name: str,
+        sample_rate: int,
+        channels: int = 2,
+        dtype: str = "float32",
+        capacity_frames: int = 131072,
+    ) -> None:
+        self.name = _normalize_shm_name(name)
+        self.sample_rate = int(sample_rate)
+        self.channels = max(1, int(channels))
+        self.dtype_name = dtype.lower().strip()
+        if self.dtype_name not in SHM_NAME_TO_DTYPE_CODE:
+            raise ValueError(f"Unsupported SHM dtype '{dtype}'")
+        self.dtype_code = SHM_NAME_TO_DTYPE_CODE[self.dtype_name]
+        self.capacity_frames = int(capacity_frames)
+        self.frame_bytes = _frame_bytes_for_dtype(self.dtype_name, self.channels)
+        self.write_cursor = 0
+        self.generation = 1
+
+        total_bytes = SHM_HEADER_STRUCT.size + self.capacity_frames * self.frame_bytes
+        try:
+            old = shared_memory.SharedMemory(name=self.name, create=False)
+            old.close()
+            old.unlink()
+        except FileNotFoundError:
+            pass
+        self._shm = shared_memory.SharedMemory(name=self.name, create=True, size=total_bytes)
+        self._write_header()
+
+    def _write_header(self) -> None:
+        SHM_HEADER_STRUCT.pack_into(
+            self._shm.buf,
+            0,
+            SHM_MAGIC,
+            SHM_VERSION,
+            self.sample_rate,
+            self.channels,
+            self.dtype_code,
+            self.capacity_frames,
+            self.write_cursor,
+            self.generation,
+        )
+
+    def write_bytes(self, raw_frames: bytes) -> int:
+        n_frames = len(raw_frames) // self.frame_bytes
+        if n_frames <= 0:
+            return 0
+        data_mv = self._shm.buf[SHM_HEADER_STRUCT.size :]
+        try:
+            start_idx = self.write_cursor % self.capacity_frames
+            first_frames = min(n_frames, self.capacity_frames - start_idx)
+            first_bytes = first_frames * self.frame_bytes
+            b_off = start_idx * self.frame_bytes
+            data_mv[b_off : b_off + first_bytes] = raw_frames[:first_bytes]
+            rem_frames = n_frames - first_frames
+            if rem_frames > 0:
+                rem_bytes = rem_frames * self.frame_bytes
+                data_mv[0:rem_bytes] = raw_frames[first_bytes : first_bytes + rem_bytes]
+        finally:
+            data_mv.release()
+        self.write_cursor += n_frames
+        self._write_header()
+        return n_frames
+
+    def bump_generation(self, new_sample_rate: int | None = None) -> None:
+        if new_sample_rate is not None:
+            self.sample_rate = int(new_sample_rate)
+        self.generation += 1
+        self._write_header()
+
+    def close(self, unlink: bool = True) -> None:
+        try:
+            self._shm.close()
+        finally:
+            if unlink:
+                try:
+                    self._shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+
+def _capture_from_dsp_shm(
+    probe: ProbeConfig,
+    duration_s: float,
+    stop_event: threading.Event | None = None,
+) -> tuple[np.ndarray, int, str, dict[str, Any]]:
+    """Read live frames from a POSIX Shared Memory Ring (`shm:///sdm_probe_<name>`)."""
+    if not probe.endpoint:
+        raise ValueError(f"Probe '{probe.probe_id}' (dsp_tap_shm) requires 'endpoint' (shm:///...).")
+    shm_name = _normalize_shm_name(probe.endpoint)
+    shm = shared_memory.SharedMemory(name=shm_name, create=False)
+    try:
+        (
+            magic,
+            version,
+            sr,
+            ch,
+            dtype_code,
+            cap_frames,
+            start_cursor,
+            start_gen,
+        ) = SHM_HEADER_STRUCT.unpack_from(shm.buf, 0)
+        if magic != SHM_MAGIC:
+            raise ValueError(f"Invalid SHM magic 0x{magic:08x} (expected 0x{SHM_MAGIC:08x} 'SDMP').")
+        if version != SHM_VERSION:
+            raise ValueError(f"Unsupported SHM header version {version} (expected {SHM_VERSION}).")
+        dtype_name = SHM_DTYPE_CODE_TO_NAME.get(dtype_code)
+        if dtype_name is None:
+            raise ValueError(f"Unsupported SHM dtype_code={dtype_code}")
+
+        frame_bytes = _frame_bytes_for_dtype(dtype_name, ch)
+        target_frames = int(round(duration_s * sr)) if duration_s > 0 else 0
+        # If producer already buffered >= target_frames and we're taking a quick snapshot,
+        # start from live cursor (or rewind up to target_frames if no new frames arrive shortly).
+        read_cursor = start_cursor
+        data_mv = shm.buf[SHM_HEADER_STRUCT.size :]
+        chunks: list[bytes] = []
+        collected_frames = 0
+        overflow_events = 0
+        gen_changes = 0
+        cur_gen = start_gen
+
+        deadline = time.monotonic() + (duration_s + 2.0 if duration_s > 0 else 600.0)
+        idle_start = time.monotonic()
+
+        try:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if target_frames > 0 and collected_frames >= target_frames:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+
+                _, _, _, _, _, _, w_cursor, gen = SHM_HEADER_STRUCT.unpack_from(shm.buf, 0)
+                if gen != cur_gen:
+                    gen_changes += 1
+                    cur_gen = gen
+                    read_cursor = w_cursor
+                    continue
+
+                avail = w_cursor - read_cursor
+                if avail <= 0:
+                    if collected_frames == 0 and start_cursor > 0 and (time.monotonic() - idle_start) > 0.15:
+                        take = min(start_cursor, cap_frames, target_frames or cap_frames)
+                        read_cursor = start_cursor - take
+                        avail = take
+                    else:
+                        time.sleep(0.004)
+                        continue
+
+                if avail > cap_frames:
+                    overflow_events += 1
+                    read_cursor = w_cursor - cap_frames
+                    avail = cap_frames
+
+                take = min(avail, target_frames - collected_frames) if target_frames > 0 else avail
+                start_idx = read_cursor % cap_frames
+                first = min(take, cap_frames - start_idx)
+                b0 = start_idx * frame_bytes
+                chunks.append(bytes(data_mv[b0 : b0 + first * frame_bytes]))
+                rem = take - first
+                if rem > 0:
+                    chunks.append(bytes(data_mv[0 : rem * frame_bytes]))
+                read_cursor += take
+                collected_frames += take
+                idle_start = time.monotonic()
+        finally:
+            data_mv.release()
+
+        raw = b"".join(chunks)
+        samples, eff_sr, enc = _decode_raw_stream(raw, channels=ch, dtype_name=dtype_name, sample_rate=sr)
+        meta = {
+            "shm_name": shm_name,
+            "overflow_events": overflow_events,
+            "generation_changes": gen_changes,
+            "detected_encoding": enc,
+        }
+        return samples, eff_sr, enc, meta
+    finally:
+        shm.close()
+
+
+def _capture_from_dsp_file(probe: ProbeConfig, duration_s: float) -> tuple[np.ndarray, int, str]:
+    """Read a snapshot or trailing window from a DSP stage dump file (.wav/.flac/.dsf/.dff/.npy/raw PCM)."""
+    if not probe.endpoint:
+        raise ValueError(f"Probe '{probe.probe_id}' (dsp_tap_file) requires 'endpoint' file path.")
+    path = Path(probe.endpoint).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"DSP tap file not found for probe '{probe.probe_id}': {path}")
+
+    ext = path.suffix.lower()
+    encoding = "pcm"
+    if ext == ".dsf":
+        max_s = int(round(duration_s * probe.sample_rate)) if (duration_s > 0 and probe.sample_rate) else None
+        data, sr_int = read_dsf(path, max_samples=max_s)
+        encoding = "dsf"
+    elif ext == ".dff":
+        max_s = int(round(duration_s * probe.sample_rate)) if (duration_s > 0 and probe.sample_rate) else None
+        data, sr_int = read_dff(path, max_samples=max_s)
+        encoding = "dff"
+    elif ext in (".wav", ".flac", ".aiff", ".aif", ".caf", ".ogg"):
+        info = sf.info(str(path))
+        if info.subtype in ("PCM_24", "PCM_32"):
+            raw_i32, sr_pcm = sf.read(str(path), dtype="int32", always_2d=True)
+            data, sr_int, is_dop = detect_and_unpack_dop_int32(raw_i32, int(sr_pcm))
+            encoding = "dop" if is_dop else "pcm"
+        else:
+            data, sr = sf.read(str(path), dtype="float64", always_2d=True)
+            sr_int = int(sr)
+    elif ext == ".npy":
+        if not probe.sample_rate:
+            raise ValueError(
+                f"Probe '{probe.probe_id}' (.npy file) requires explicit sample_rate."
+            )
+        data = ensure_2d(np.load(str(path)))
+        sr_int = int(probe.sample_rate)
+    else:
+        if not probe.sample_rate:
+            raise ValueError(
+                f"Probe '{probe.probe_id}' (raw PCM/DSD file) requires explicit sample_rate."
+            )
+        ext_key = ext.lstrip(".")
+        dtype_hint = (
+            ext_key
+            if ext_key in (*RAW_DTYPE_MAP.keys(), "dop32", "dsd_u32_be", "dsd_u32_le")
+            else probe.dtype
+        )
+        raw = path.read_bytes()
+        data, sr_int, encoding = _decode_raw_stream(
+            raw,
+            channels=probe.channels,
+            dtype_name=dtype_hint,
+            sample_rate=int(probe.sample_rate),
+        )
+
+    if duration_s > 0:
+        max_frames = int(round(duration_s * sr_int))
+        if data.shape[0] > max_frames:
+            data = data[-max_frames:]
+    return ensure_2d(data), sr_int, encoding
+
+
+def _capture_from_dsp_pipe(
+    probe: ProbeConfig,
+    duration_s: float,
+    stop_event: threading.Event | None = None,
+) -> tuple[np.ndarray, int, str]:
+    """Capture interleaved raw PCM/DoP/DSD from a DSP stage pipe (FIFO, unix://, or udp://host:port)."""
+    if not probe.endpoint:
+        raise ValueError(f"Probe '{probe.probe_id}' (dsp_tap_pipe) requires 'endpoint'.")
+    if not probe.sample_rate:
+        raise ValueError(f"Probe '{probe.probe_id}' (dsp_tap_pipe) requires explicit sample_rate.")
+
+    sr = int(probe.sample_rate)
+    ch = max(1, int(probe.channels))
+    frame_bytes = _frame_bytes_for_dtype(probe.dtype, ch)
+    target_bytes = int(round(duration_s * sr)) * frame_bytes if duration_s > 0 else 0
+
+    ep = probe.endpoint.strip()
+    chunks: list[bytes] = []
+    total_bytes = 0
+    deadline = time.monotonic() + (duration_s + 2.0 if duration_s > 0 else 600.0)
+
+    def _should_stop() -> bool:
+        if stop_event is not None and stop_event.is_set():
+            return True
+        if target_bytes > 0 and total_bytes >= target_bytes:
+            return True
+        return time.monotonic() >= deadline
+
+    if ep.startswith("udp://"):
+        host_port = ep[len("udp://") :]
+        host, port_str = host_port.rsplit(":", 1)
+        host = host or "127.0.0.1"
+        port = int(port_str)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.settimeout(0.1)
+        try:
+            while not _should_stop():
+                try:
+                    pkt, _ = sock.recvfrom(65536)
+                    if pkt:
+                        chunks.append(pkt)
+                        total_bytes += len(pkt)
+                except TimeoutError:
+                    continue
+        finally:
+            sock.close()
+    elif ep.startswith("unix://"):
+        sock_path = ep[len("unix://") :]
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(sock_path)
+        sock.settimeout(0.1)
+        try:
+            while not _should_stop():
+                try:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    total_bytes += len(data)
+                except TimeoutError:
+                    continue
+        finally:
+            sock.close()
+    else:
+        fifo_path = Path(ep).expanduser()
+        if not fifo_path.exists():
+            raise FileNotFoundError(f"DSP tap FIFO not found: {fifo_path}")
+        fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            while not _should_stop():
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if not ready:
+                    continue
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    if total_bytes > 0:
+                        break
+                    time.sleep(0.02)
+                    continue
+                chunks.append(data)
+                total_bytes += len(data)
+        finally:
+            os.close(fd)
+
+    buf = b"".join(chunks)
+    if target_bytes > 0 and len(buf) > target_bytes:
+        buf = buf[:target_bytes]
+    return _decode_raw_stream(buf, channels=ch, dtype_name=probe.dtype, sample_rate=sr)
+
+
+def _split_device_uid_and_name(device: str | int | None) -> tuple[str | None, str | None]:
+    if not isinstance(device, str) or not device.strip():
+        return None, None
+    s = device.strip()
+    if ":" in s or s.startswith("BuiltIn") or "." in s:
+        return s, None
+    return None, s
+
+
+def capture_single_probe_with_meta(
+    probe: ProbeConfig,
+    duration_s: float,
+    artifact_dir: Path | None = None,
+) -> tuple[np.ndarray, int, str, dict[str, Any]]:
+    """Capture audio synchronously from any ProbeConfig -> (samples, sample_rate, encoding, extra_meta)."""
+    st = probe.source_type
+    if st in ("coreaudio_input", "e1da_adc"):
+        sd = _import_sounddevice()
+        backend_hint = "e1da" if st == "e1da_adc" else "loopback"
+        dev_id = resolve_device_id(probe.device, direction="input", backend=backend_hint)
+        if probe.sample_rate is not None:
+            sr = int(probe.sample_rate)
+        else:
+            info = sd.query_devices(dev_id)
+            sr = int(round(float(info.get("default_samplerate", 48000.0))))
+        frames = max(1, int(round(duration_s * sr)))
+        rec = sd.rec(
+            frames,
+            samplerate=sr,
+            channels=int(probe.channels),
+            dtype=probe.dtype,
+            device=dev_id,
+            blocking=True,
+        )
+        return ensure_2d(rec), sr, "pcm", {}
+
+    if st in COREAUDIO_TAP_TYPES:
+        mode_map = {
+            "coreaudio_process_tap": "process",
+            "coreaudio_device_tap": "device",
+            "coreaudio_global_tap": "global",
+        }
+        tmp_wav: Path | None = None
+        if artifact_dir is not None:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            tmp_wav = artifact_dir / f"_tap_{probe.probe_id}_{uuid.uuid4().hex[:8]}.wav"
+        dev_uid, dev_name = _split_device_uid_and_name(probe.device)
+        payload = capture_coreaudio_tap(
+            mode=mode_map[st],
+            duration_s=duration_s,
+            output_wav=tmp_wav,
+            pid=probe.process_pid,
+            bundle_id=probe.bundle_id,
+            device_uid=dev_uid,
+            device_name=dev_name,
+            stream_index=probe.stream_index,
+        )
+        wav_path = Path(payload["output_wav"])
+        try:
+            data, sr_read = sf.read(str(wav_path), dtype="float64", always_2d=True)
+        finally:
+            if tmp_wav is not None and wav_path.exists():
+                wav_path.unlink(missing_ok=True)
+        extra = {
+            "first_host_time_ns": payload.get("first_host_time_ns", 0),
+            "dropped_frames": payload.get("dropped_frames", 0),
+            "segments": payload.get("segments", []),
+        }
+        return ensure_2d(data), int(sr_read), "pcm", extra
+
+    if st == "dsp_tap_pipe":
+        arr, sr, enc = _capture_from_dsp_pipe(probe, duration_s=duration_s)
+        return arr, sr, enc, {}
+
+    if st == "dsp_tap_shm":
+        return _capture_from_dsp_shm(probe, duration_s=duration_s)
+
+    if st == "dsp_tap_file":
+        arr, sr, enc = _capture_from_dsp_file(probe, duration_s=duration_s)
+        return arr, sr, enc, {}
+
+    raise ValueError(f"Unsupported probe source_type: {st}")
+
+
+def capture_single_probe(
+    probe: ProbeConfig,
+    duration_s: float,
+    artifact_dir: Path | None = None,
+) -> tuple[np.ndarray, int]:
+    """Capture audio synchronously from any ProbeConfig source type."""
+    arr, sr, _, _ = capture_single_probe_with_meta(
+        probe,
+        duration_s=duration_s,
+        artifact_dir=artifact_dir,
+    )
+    return arr, sr
+
+
+class _SingleProbeBackgroundRunner:
+    """Runs a continuous background recording for one probe until stop() is called."""
+
+    def __init__(self, probe: ProbeConfig, out_wav: Path, max_duration_s: float = 600.0) -> None:
+        self.probe = probe
+        self.out_wav = out_wav
+        self.max_duration_s = max_duration_s
+        self.sample_rate: int = int(probe.sample_rate or 48000)
+        self.error: str | None = None
+
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sd_stream: Any = None
+        self._sd_chunks: list[np.ndarray] = []
+        self._sd_lock = threading.Lock()
+        self._tap_recorder: CoreAudioTapRecorder | None = None
+        self._stream_audio: np.ndarray | None = None
+
+    def start(self) -> None:
+        st = self.probe.source_type
+        self.out_wav.parent.mkdir(parents=True, exist_ok=True)
+
+        if st in ("coreaudio_input", "e1da_adc"):
+            sd = _import_sounddevice()
+            backend_hint = "e1da" if st == "e1da_adc" else "loopback"
+            dev_id = resolve_device_id(self.probe.device, direction="input", backend=backend_hint)
+            if self.probe.sample_rate is None:
+                info = sd.query_devices(dev_id)
+                self.sample_rate = int(round(float(info.get("default_samplerate", 48000.0))))
+            max_frames = int(round(self.max_duration_s * self.sample_rate))
+            captured = [0]
+
+            def _cb(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+                _ = time_info, status
+                with self._sd_lock:
+                    if captured[0] < max_frames:
+                        self._sd_chunks.append(indata.copy())
+                        captured[0] += frames
+
+            self._sd_stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=int(self.probe.channels),
+                dtype=self.probe.dtype,
+                device=dev_id,
+                callback=_cb,
+            )
+            self._sd_stream.start()
+            return
+
+        if st in COREAUDIO_TAP_TYPES:
+            mode_map = {
+                "coreaudio_process_tap": "process",
+                "coreaudio_device_tap": "device",
+                "coreaudio_global_tap": "global",
+            }
+            dev_uid, dev_name = _split_device_uid_and_name(self.probe.device)
+            self._tap_recorder = CoreAudioTapRecorder(
+                mode=mode_map[st],
+                output_wav=self.out_wav,
+                pid=self.probe.process_pid,
+                bundle_id=self.probe.bundle_id,
+                device_uid=dev_uid,
+                device_name=dev_name,
+                stream_index=self.probe.stream_index,
+                max_duration_s=self.max_duration_s,
+            )
+            self._tap_recorder.start()
+            return
+
+        if st in ("dsp_tap_pipe", "dsp_tap_shm"):
+            def _run_stream() -> None:
+                try:
+                    if st == "dsp_tap_shm":
+                        arr, sr, _, _ = _capture_from_dsp_shm(
+                            self.probe,
+                            duration_s=self.max_duration_s,
+                            stop_event=self._stop_event,
+                        )
+                    else:
+                        arr, sr, _ = _capture_from_dsp_pipe(
+                            self.probe,
+                            duration_s=self.max_duration_s,
+                            stop_event=self._stop_event,
+                        )
+                    self._stream_audio = arr
+                    self.sample_rate = sr
+                except Exception as exc:
+                    self.error = str(exc)
+
+            self._thread = threading.Thread(
+                target=_run_stream,
+                name=f"probe-stream-{self.probe.probe_id}",
+                daemon=True,
+            )
+            self._thread.start()
+            return
+
+        if st == "dsp_tap_file":
+            return
+
+        raise ValueError(f"Unsupported source_type for session: {st}")
+
+    def stop(self) -> tuple[np.ndarray, int, str | None]:
+        st = self.probe.source_type
+        if st in ("coreaudio_input", "e1da_adc"):
+            if self._sd_stream is not None:
+                try:
+                    self._sd_stream.stop()
+                    self._sd_stream.close()
+                finally:
+                    self._sd_stream = None
+            with self._sd_lock:
+                arr = (
+                    ensure_2d(np.concatenate(self._sd_chunks, axis=0))
+                    if self._sd_chunks
+                    else np.zeros((0, self.probe.channels), dtype=np.float64)
+                )
+            if arr.shape[0] > 0:
+                sf.write(str(self.out_wav), arr.astype(np.float32), self.sample_rate, subtype="FLOAT")
+                return arr, self.sample_rate, str(self.out_wav)
+            return arr, self.sample_rate, None
+
+        if st in COREAUDIO_TAP_TYPES:
+            if self._tap_recorder is None:
+                return np.zeros((0, self.probe.channels), dtype=np.float64), self.sample_rate, None
+            payload = self._tap_recorder.stop()
+            self.sample_rate = int(round(float(payload.get("sample_rate", self.sample_rate))))
+            if self.out_wav.exists():
+                arr, sr = sf.read(str(self.out_wav), dtype="float64", always_2d=True)
+                return ensure_2d(arr), int(sr), str(self.out_wav)
+            return np.zeros((0, self.probe.channels), dtype=np.float64), self.sample_rate, None
+
+        if st in ("dsp_tap_pipe", "dsp_tap_shm"):
+            self._stop_event.set()
+            if self._thread is not None:
+                self._thread.join(timeout=3.0)
+                self._thread = None
+            if self.error:
+                raise RuntimeError(self.error)
+            arr = (
+                self._stream_audio
+                if self._stream_audio is not None
+                else np.zeros((0, self.probe.channels), dtype=np.float64)
+            )
+            if arr.shape[0] > 0:
+                sf.write(str(self.out_wav), arr.astype(np.float32), self.sample_rate, subtype="FLOAT")
+                return arr, self.sample_rate, str(self.out_wav)
+            return arr, self.sample_rate, None
+
+        if st == "dsp_tap_file":
+            arr, sr, _ = _capture_from_dsp_file(self.probe, duration_s=0.0)
+            self.sample_rate = sr
+            if arr.shape[0] > 0:
+                sf.write(str(self.out_wav), arr.astype(np.float32), sr, subtype="FLOAT")
+                return arr, sr, str(self.out_wav)
+            return arr, sr, None
+
+        return np.zeros((0, self.probe.channels), dtype=np.float64), self.sample_rate, None
+
+
+class MultiProbeSession:
+    """Simultaneous background recording across multiple attached chain probes + CoreAudioWatcher."""
+
+    def __init__(
+        self,
+        probes: list[ProbeConfig],
+        artifact_dir: Path,
+        session_id: str | None = None,
+        watch_music_app: bool = True,
+        poll_interval_s: float = 0.5,
+        max_duration_s: float = 600.0,
+    ) -> None:
+        self.session_id = session_id or f"mprobe_{uuid.uuid4().hex[:10]}"
+        self.probes = sorted(probes, key=lambda p: (p.order, p.probe_id))
+        self.artifact_dir = artifact_dir
+        self.max_duration_s = max_duration_s
+        self._started_at_utc = utc_now_iso()
+        self._stopped_at_utc: str | None = None
+        self._t0 = 0.0
+        self._active = False
+        self._runners: dict[str, _SingleProbeBackgroundRunner] = {}
+        self.probe_wavs: dict[str, str] = {}
+        self.watcher = CoreAudioWatcher(
+            device_spec=None,
+            poll_interval_s=poll_interval_s,
+            watch_music_app=watch_music_app,
+        )
+
+    def start(self) -> tuple[SessionInfo, dict[str, str]]:
+        self.artifact_dir.mkdir(parents=True, exist_ok=True)
+        self._t0 = time.monotonic()
+        self._started_at_utc = utc_now_iso()
+        errors: dict[str, str] = {}
+
+        for p in self.probes:
+            wav_path = self.artifact_dir / f"{self.session_id}_{p.probe_id}.wav"
+            runner = _SingleProbeBackgroundRunner(p, wav_path, max_duration_s=self.max_duration_s)
+            try:
+                runner.start()
+                self._runners[p.probe_id] = runner
+            except Exception as exc:
+                errors[p.probe_id] = str(exc)
+
+        if not self._runners:
+            raise RuntimeError(f"All probes failed to start: {errors}")
+
+        self._active = True
+        self.watcher.start(t0_monotonic=self._t0)
+        return self.info(), errors
+
+    def stop(
+        self,
+    ) -> tuple[SessionInfo, dict[str, tuple[np.ndarray, int, str | None]], dict[str, str], list[CoreAudioEvent]]:
+        self._active = False
+        self._stopped_at_utc = utc_now_iso()
+        events = self.watcher.stop()
+
+        results: dict[str, tuple[np.ndarray, int, str | None]] = {}
+        errors: dict[str, str] = {}
+        for pid, runner in self._runners.items():
+            try:
+                arr, sr, wav_str = runner.stop()
+                results[pid] = (arr, sr, wav_str)
+                if wav_str:
+                    self.probe_wavs[pid] = wav_str
+            except Exception as exc:
+                errors[pid] = str(exc)
+
+        return self.info(), results, errors, events
+
+    def info(self) -> SessionInfo:
+        elapsed = max(0.0, time.monotonic() - self._t0) if self._t0 > 0 else 0.0
+        primary_sr = next(
+            (p.sample_rate for p in self.probes if p.sample_rate is not None),
+            48000,
+        )
+        return SessionInfo(
+            session_id=self.session_id,
+            active=self._active,
+            profile="multi_probe",
+            backend="multi_probe",
+            source_mode="music_app_live",
+            sample_rate=int(primary_sr),
+            channels=2,
+            started_at_utc=self._started_at_utc,
+            stopped_at_utc=self._stopped_at_utc,
+            elapsed_s=round(elapsed, 3),
+            captured_frames=0,
+            events_count=len(self.watcher.events),
+            probe_ids=[p.probe_id for p in self.probes],
+        )
+
+
+class ProbeRegistry:
+    """Registry of named measurement probes ordered along the audio signal chain."""
+
+    def __init__(self) -> None:
+        self._probes: dict[str, ProbeConfig] = {}
+        self.last_captures: dict[str, dict[str, Any]] = {}
+        self.active_multi_session: MultiProbeSession | None = None
+
+    def attach(self, probe: ProbeConfig) -> ProbeConfig:
+        self._probes[probe.probe_id] = probe.model_copy(deep=True)
+        return self._probes[probe.probe_id]
+
+    def detach(self, probe_id: str) -> bool:
+        return self._probes.pop(probe_id, None) is not None
+
+    def configure_chain(
+        self,
+        probes: list[ProbeConfig],
+        replace_all: bool = True,
+    ) -> list[ProbeConfig]:
+        """Atomically attach a batch of probes (optionally clearing existing topology first)."""
+        if replace_all:
+            self._probes.clear()
+        for p in probes:
+            self.attach(p)
+        return self.list_ordered(enabled_only=False)
+
+    def get(self, probe_id: str) -> ProbeConfig:
+        if probe_id not in self._probes:
+            raise KeyError(
+                f"Probe '{probe_id}' is not attached. Attached probes: {list(self._probes.keys())}"
+            )
+        return self._probes[probe_id]
+
+    def list_ordered(self, probe_ids: list[str] | None = None, enabled_only: bool = True) -> list[ProbeConfig]:
+        if probe_ids is not None:
+            selected = [self.get(pid) for pid in probe_ids]
+        else:
+            selected = [p for p in self._probes.values() if (p.enabled or not enabled_only)]
+        return sorted(selected, key=lambda p: (p.order, p.probe_id))
+
+    def capture_concurrent(
+        self,
+        probe_ids: list[str] | None,
+        duration_s: float,
+        artifact_dir: Path,
+    ) -> dict[str, dict[str, Any]]:
+        """Capture from one or multiple probes simultaneously.
+
+        When >= 2 macOS CoreAudio taps are requested, batches them into ONE native
+        `capture-multi` process aligned by hardware `mHostTime` (< 1 sample jitter).
+        """
+        targets = self.list_ordered(probe_ids=probe_ids, enabled_only=True)
+        if not targets:
+            raise ValueError("No enabled probes attached. Use attach_probe first.")
+
+        ca_taps = [p for p in targets if p.source_type in COREAUDIO_TAP_TYPES]
+        other_probes = [p for p in targets if p.source_type not in COREAUDIO_TAP_TYPES]
+        use_multi_tap = len(ca_taps) >= 2
+        individual_probes = other_probes if use_multi_tap else targets
+
+        num_workers = len(individual_probes) + (1 if use_multi_tap else 0)
+        barrier = threading.Barrier(max(1, num_workers))
+        out: dict[str, dict[str, Any]] = {}
+
+        def _single_worker(p: ProbeConfig) -> dict[str, dict[str, Any]]:
+            try:
+                barrier.wait(timeout=5.0)
+            except threading.BrokenBarrierError:
+                pass
+            try:
+                audio, sr, enc, meta = capture_single_probe_with_meta(
+                    p,
+                    duration_s=duration_s,
+                    artifact_dir=artifact_dir,
+                )
+                return {
+                    p.probe_id: {
+                        "ok": True,
+                        "probe": p,
+                        "audio": audio,
+                        "sample_rate": sr,
+                        "detected_encoding": enc,
+                        "meta": meta,
+                        "error": None,
+                    }
+                }
+            except Exception as exc:
+                return {
+                    p.probe_id: {
+                        "ok": False,
+                        "probe": p,
+                        "audio": None,
+                        "sample_rate": p.sample_rate or 0,
+                        "detected_encoding": "pcm",
+                        "meta": {},
+                        "error": str(exc),
+                    }
+                }
+
+        def _multi_tap_worker(tap_probes: list[ProbeConfig]) -> dict[str, dict[str, Any]]:
+            try:
+                barrier.wait(timeout=5.0)
+            except threading.BrokenBarrierError:
+                pass
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            mode_map = {
+                "coreaudio_process_tap": "process",
+                "coreaudio_device_tap": "device",
+                "coreaudio_global_tap": "global",
+            }
+            tmp_paths: dict[str, Path] = {}
+            spec_items: list[dict[str, Any]] = []
+            by_id = {p.probe_id: p for p in tap_probes}
+            for p in tap_probes:
+                tmp_w = artifact_dir / f"_mtap_{p.probe_id}_{uuid.uuid4().hex[:8]}.wav"
+                tmp_paths[p.probe_id] = tmp_w
+                dev_uid, dev_name = _split_device_uid_and_name(p.device)
+                spec_items.append(
+                    {
+                        "probe_id": p.probe_id,
+                        "mode": mode_map[p.source_type],
+                        "pid": p.process_pid,
+                        "bundle_id": p.bundle_id,
+                        "device_uid": dev_uid,
+                        "device_name": dev_name,
+                        "stream_index": p.stream_index,
+                        "duration_s": duration_s,
+                        "output_wav": str(tmp_w),
+                    }
+                )
+            batch_out: dict[str, dict[str, Any]] = {}
+            try:
+                multi_payload = capture_coreaudio_taps_multi(spec_items)
+                for item in multi_payload.get("results", []):
+                    pid = item["probe_id"]
+                    pl = item["payload"]
+                    p = by_id[pid]
+                    if pl.get("status") != "ok":
+                        batch_out[pid] = {
+                            "ok": False,
+                            "probe": p,
+                            "audio": None,
+                            "sample_rate": 0,
+                            "detected_encoding": "pcm",
+                            "meta": {},
+                            "error": pl.get("error") or "capture-multi tap error",
+                        }
+                        continue
+                    wpath = Path(pl["output_wav"])
+                    data, sr_r = sf.read(str(wpath), dtype="float64", always_2d=True)
+                    batch_out[pid] = {
+                        "ok": True,
+                        "probe": p,
+                        "audio": ensure_2d(data),
+                        "sample_rate": int(sr_r),
+                        "detected_encoding": "pcm",
+                        "meta": {
+                            "first_host_time_ns": pl.get("first_host_time_ns", 0),
+                            "trimmed_leading_frames": pl.get("trimmed_leading_frames", 0),
+                            "dropped_frames": pl.get("dropped_frames", 0),
+                            "segments": pl.get("segments", []),
+                        },
+                        "error": None,
+                    }
+            except Exception as exc:
+                for p in tap_probes:
+                    batch_out[p.probe_id] = {
+                        "ok": False,
+                        "probe": p,
+                        "audio": None,
+                        "sample_rate": 0,
+                        "detected_encoding": "pcm",
+                        "meta": {},
+                        "error": str(exc),
+                    }
+            finally:
+                for tmp_w in tmp_paths.values():
+                    tmp_w.unlink(missing_ok=True)
+            return batch_out
+
+        with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+            futs = [pool.submit(_single_worker, p) for p in individual_probes]
+            if use_multi_tap:
+                futs.append(pool.submit(_multi_tap_worker, ca_taps))
+            for fut in as_completed(futs):
+                out.update(fut.result())
+
+        return {p.probe_id: out[p.probe_id] for p in targets if p.probe_id in out}

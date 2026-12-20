@@ -1,0 +1,151 @@
+{
+  "default_profile": "loopback_48k",
+  "artifact_dir": "./artifacts",
+  "profiles": {
+    "loopback_44k1": {
+      "name": "loopback_44k1",
+      "backend": "loopback",
+      "source_mode": "synthetic",
+      "input_device": "BlackHole 2ch",
+      "output_device": "BlackHole 2ch",
+      "sample_rate": 44100,
+      "channels": 2,
+      "dtype": "float32",
+      "audio_band_hz": [20.0, 20000.0],
+      "oob_band_hz": null,
+      "calibration_offset_db": 0.0,
+      "notes": "Software-in-the-Loop loopback at 44.1 kHz grid"
+    },
+    "loopback_48k": {
+      "name": "loopback_48k",
+      "backend": "loopback",
+      "source_mode": "synthetic",
+      "input_device": "BlackHole 2ch",
+      "output_device": "BlackHole 2ch",
+      "sample_rate": 48000,
+      "channels": 2,
+      "dtype": "float32",
+      "audio_band_hz": [20.0, 20000.0],
+      "oob_band_hz": null,
+      "calibration_offset_db": 0.0,
+      "notes": "Software-in-the-Loop loopback at 48 kHz grid"
+    },
+    "loopback_192k": {
+      "name": "loopback_192k",
+      "backend": "loopback",
+      "source_mode": "synthetic",
+      "input_device": "BlackHole 2ch",
+      "output_device": "BlackHole 2ch",
+      "sample_rate": 192000,
+      "channels": 2,
+      "dtype": "float32",
+      "audio_band_hz": [20.0, 20000.0],
+      "oob_band_hz": [24000.0, 90000.0],
+      "calibration_offset_db": 0.0,
+      "notes": "Software-in-the-Loop wideband capture for modulator/imaging checks"
+    },
+    "e1da_cosmos_192k": {
+      "name": "e1da_cosmos_192k",
+      "backend": "e1da",
+      "source_mode": "synthetic",
+      "input_device": "Cosmos ADC",
+      "output_device": null,
+      "sample_rate": 192000,
+      "channels": 2,
+      "dtype": "float32",
+      "audio_band_hz": [20.0, 20000.0],
+      "oob_band_hz": [24000.0, 90000.0],
+      "calibration_offset_db": 0.0,
+      "input_range_vrms": 4.5,
+      "notes": "Hardware-in-the-Loop capture via E1DA Cosmos ADC / ADCiso / ADC DM at 192 kHz"
+    },
+    "e1da_cosmos_384k": {
+      "name": "e1da_cosmos_384k",
+      "backend": "e1da",
+      "source_mode": "synthetic",
+      "input_device": "Cosmos ADC",
+      "output_device": null,
+      "sample_rate": 384000,
+      "channels": 2,
+      "dtype": "float32",
+      "audio_band_hz": [20.0, 20000.0],
+      "oob_band_hz": [24000.0, 180000.0],
+      "calibration_offset_db": 0.0,
+      "input_range_vrms": 4.5,
+      "notes": "Wideband E1DA Cosmos ADC capture for SDM noise-shaping and ultrasonic idle tones"
+    },
+    "e1da_live_tracks": {
+      "name": "e1da_live_tracks",
+      "backend": "e1da",
+      "source_mode": "music_app_live",
+      "input_device": "Cosmos ADC",
+      "output_device": null,
+      "sample_rate": 192000,
+      "channels": 2,
+      "dtype": "float32",
+      "audio_band_hz": [20.0, 20000.0],
+      "oob_band_hz": [24000.0, 90000.0],
+      "calibration_offset_db": 0.0,
+      "input_range_vrms": 4.5,
+      "notes": "Live Hardware-in-the-Loop monitoring of player -> DSP -> DAC -> E1DA Cosmos ADC"
+    }
+  },
+  "probes": {
+    "source_music_app": {
+      "probe_id": "source_music_app",
+      "source_type": "coreaudio_process_tap",
+      "stage": "source_output",
+      "order": 10,
+      "bundle_id": "com.apple.Music",
+      "channels": 2,
+      "enabled": false,
+      "notes": "Example tap directly on Music.app CoreAudio output (macOS 14.2+)"
+    },
+    "dsp_stage_resampler": {
+      "probe_id": "dsp_stage_resampler",
+      "source_type": "dsp_tap_pipe",
+      "stage": "dsp_stage",
+      "order": 20,
+      "endpoint": "udp://127.0.0.1:19001",
+      "sample_rate": 192000,
+      "channels": 2,
+      "dtype": "float32",
+      "enabled": false,
+      "notes": "Example tap on an internal DSP element streaming raw PCM over UDP/FIFO/Unix socket"
+    },
+    "virtual_interface": {
+      "probe_id": "virtual_interface",
+      "source_type": "coreaudio_device_tap",
+      "stage": "virtual_interface",
+      "order": 30,
+      "device": "BlackHole 2ch",
+      "stream_index": 0,
+      "channels": 2,
+      "enabled": false,
+      "notes": "Example tap on any CoreAudio virtual audio interface (e.g. BlackHole or virtual transport)"
+    },
+    "render_dac_output": {
+      "probe_id": "render_dac_output",
+      "source_type": "coreaudio_device_tap",
+      "stage": "render_device",
+      "order": 40,
+      "device": "E30 II Lite",
+      "stream_index": 0,
+      "channels": 2,
+      "enabled": false,
+      "notes": "Example tap directly on the final CoreAudio rendering DAC stream before USB output"
+    },
+    "hardware_adc_analog": {
+      "probe_id": "hardware_adc_analog",
+      "source_type": "e1da_adc",
+      "stage": "hardware_adc",
+      "order": 50,
+      "device": "Cosmos ADC",
+      "sample_rate": 192000,
+      "channels": 2,
+      "input_range_vrms": 4.5,
+      "enabled": false,
+      "notes": "Example Hardware-in-the-Loop ADC tap after the physical DAC analog output"
+    }
+  }
+}
