@@ -1,3 +1,3 @@
-"""SDM Lab Audio MCP — universal macOS multi-probe audio & DSP measurement server."""
+"""SDM Lab Audio MCP — cross-platform (macOS arm64/Intel, Linux, Windows) multi-probe audio & DSP measurement server."""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

@@ -28,9 +28,9 @@ def _locate_swift_source() -> Path:
 
 
 def ensure_tap_helper_binary(force_rebuild: bool = False) -> Path:
-    """Ensure the native Swift CoreAudio Tap helper binary is available and up to date."""
+    """Ensure the native Swift CoreAudio Tap helper binary is available for host arch (arm64 or Intel x86_64)."""
     if platform.system() != "Darwin":
-        raise RuntimeError("CoreAudio Process/Device Tap is only supported on macOS 14.2+.")
+        raise RuntimeError("CoreAudio Process/Device Tap is only supported on macOS (arm64 & Intel x86_64).")
 
     env_bin = os.environ.get("SDM_LAB_TAP_HELPER_BIN")
     if env_bin and not force_rebuild:
@@ -46,40 +46,46 @@ def ensure_tap_helper_binary(force_rebuild: bool = False) -> Path:
         build_dir = Path.home() / ".cache" / "sdm-lab-audio-mcp"
     else:
         build_dir = src.parent / ".build"
-    binary = build_dir / "macos_coreaudio_tap"
 
-    needs_build = (
-        force_rebuild
-        or not binary.exists()
-        or binary.stat().st_mtime < src.stat().st_mtime
+    # Prefer an existing Universal2 binary (`macos_coreaudio_tap`), else arch-specific cached binary
+    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+    universal_bin = build_dir / "macos_coreaudio_tap"
+    arch_bin = build_dir / f"macos_coreaudio_tap_{arch}"
+
+    if not force_rebuild and universal_bin.exists() and universal_bin.stat().st_mtime >= src.stat().st_mtime:
+        return universal_bin
+    if not force_rebuild and arch_bin.exists() and arch_bin.stat().st_mtime >= src.stat().st_mtime:
+        return arch_bin
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    target_triple = f"{arch}-apple-macosx13.0"
+    proc = subprocess.run(
+        [
+            "swiftc",
+            "-O",
+            "-target",
+            target_triple,
+            str(src),
+            "-framework",
+            "CoreAudio",
+            "-framework",
+            "AudioToolbox",
+            "-framework",
+            "Foundation",
+            "-o",
+            str(arch_bin),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90.0,
+        check=False,
     )
-    if needs_build:
-        build_dir.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            [
-                "swiftc",
-                "-O",
-                str(src),
-                "-framework",
-                "CoreAudio",
-                "-framework",
-                "AudioToolbox",
-                "-framework",
-                "Foundation",
-                "-o",
-                str(binary),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60.0,
-            check=False,
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to compile native CoreAudio tap helper ({src}) for {target_triple}:\n"
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Failed to compile native CoreAudio tap helper ({src}):\n"
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
-    return binary
+    return arch_bin
 
 
 def discover_coreaudio_targets(timeout_s: float = 10.0) -> dict[str, Any]:

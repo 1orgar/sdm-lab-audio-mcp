@@ -182,42 +182,43 @@ def test_dsp_tap_pipe_fifo_and_udp_streaming(tmp_path: Path) -> None:
     sig = generate_sine(1000.0, dur, sr, amplitude_dbfs=-3.0, channels=2).astype("<f4")
     pcm_bytes = sig.tobytes()
 
-    # 1. POSIX Named FIFO test
-    fifo_path = tmp_path / "dsp_stage_tap.fifo"
-    os.mkfifo(str(fifo_path))
+    # 1. POSIX Named FIFO test (macOS / Linux)
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "dsp_stage_tap.fifo"
+        os.mkfifo(str(fifo_path))
 
-    def _fifo_writer() -> None:
-        # Open write-end (blocks until reader opens), write PCM in chunks, then close
-        with open(fifo_path, "wb") as f:
-            chunk = 8192
-            for off in range(0, len(pcm_bytes), chunk):
-                f.write(pcm_bytes[off : off + chunk])
-                f.flush()
-                time.sleep(0.005)
+        def _fifo_writer() -> None:
+            # Open write-end (blocks until reader opens), write PCM in chunks, then close
+            with open(fifo_path, "wb") as f:
+                chunk = 8192
+                for off in range(0, len(pcm_bytes), chunk):
+                    f.write(pcm_bytes[off : off + chunk])
+                    f.flush()
+                    time.sleep(0.005)
 
-    writer_t = threading.Thread(target=_fifo_writer, daemon=True)
-    writer_t.start()
+        writer_t = threading.Thread(target=_fifo_writer, daemon=True)
+        writer_t.start()
 
-    tools["attach_probe"](
-        probe_id="dsp_fifo",
-        source_type="dsp_tap_pipe",
-        stage="dsp_stage",
-        order=15,
-        endpoint=str(fifo_path),
-        sample_rate=sr,
-        channels=2,
-        dtype="float32",
-    )
-    r_fifo = tools["capture_probes"](
-        probe_ids=["dsp_fifo"],
-        duration_s=dur,
-        render_spectrograms=True,
-        n_fft=1024,
-    )
-    writer_t.join(timeout=3.0)
-    assert r_fifo.metrics["succeeded_count"] == 1
-    assert abs(r_fifo.metrics["probes"][0]["peak_dbfs"] - (-3.0)) < 0.2
-    assert _is_valid_png(r_fifo.metrics["probes"][0]["spectrogram_png_path"])
+        tools["attach_probe"](
+            probe_id="dsp_fifo",
+            source_type="dsp_tap_pipe",
+            stage="dsp_stage",
+            order=15,
+            endpoint=str(fifo_path),
+            sample_rate=sr,
+            channels=2,
+            dtype="float32",
+        )
+        r_fifo = tools["capture_probes"](
+            probe_ids=["dsp_fifo"],
+            duration_s=dur,
+            render_spectrograms=True,
+            n_fft=1024,
+        )
+        writer_t.join(timeout=3.0)
+        assert r_fifo.metrics["succeeded_count"] == 1
+        assert abs(r_fifo.metrics["probes"][0]["peak_dbfs"] - (-3.0)) < 0.2
+        assert _is_valid_png(r_fifo.metrics["probes"][0]["spectrogram_png_path"])
 
     # 2. UDP raw PCM stream test (pick free ephemeral port)
     probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

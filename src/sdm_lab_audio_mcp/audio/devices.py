@@ -9,8 +9,46 @@ from typing import Any
 
 from sdm_lab_audio_mcp.models import AudioDeviceInfo
 
-LOOPBACK_PATTERNS = ("blackhole", "loopback", "soundflower", "vb-cable", "virtual")
+LOOPBACK_PATTERNS = (
+    "blackhole",
+    "loopback",
+    "soundflower",
+    "vb-cable",
+    "cable output",
+    "voicemeeter",
+    "virtual",
+    "stereo mix",
+    "monitor",
+    "aloop",
+    "pipewire",
+)
 E1DA_PATTERNS = ("cosmos adc", "e1da", "adciso", "adc dm", "cosmos")
+
+
+def _hostapi_priority(hostapi_name: str) -> int:
+    """Rank PortAudio Host APIs so high-resolution low-latency APIs win over legacy MME/DirectSound."""
+    h = hostapi_name.lower()
+    if "core audio" in h:
+        return 0
+    if "asio" in h:
+        return 1
+    if "wasapi" in h:
+        return 2
+    if "wdm-ks" in h or "wdm" in h:
+        return 3
+    if "jack" in h:
+        return 1
+    if "pipewire" in h:
+        return 2
+    if "alsa" in h:
+        return 3
+    if "pulse" in h:
+        return 4
+    if "directsound" in h:
+        return 5
+    if "mme" in h:
+        return 6
+    return 10
 
 
 def _import_sounddevice() -> Any:
@@ -76,23 +114,30 @@ def resolve_device_id(
 
     if isinstance(device_spec, str) and device_spec.strip():
         needle = device_spec.strip().lower()
+        # Sort by preferred low-latency Host API (WASAPI/ASIO > MME on Windows; ALSA/PipeWire on Linux)
+        ranked = sorted(
+            (d for d in devices if _supports_dir(d)),
+            key=lambda d: (_hostapi_priority(d.hostapi), d.index),
+        )
         # Exact match first
-        for d in devices:
-            if d.name.lower() == needle and _supports_dir(d):
+        for d in ranked:
+            if d.name.lower() == needle:
                 return d.index
         # Substring match second
-        for d in devices:
-            if needle in d.name.lower() and _supports_dir(d):
+        for d in ranked:
+            if needle in d.name.lower():
                 return d.index
         raise ValueError(
             f"No {direction} audio device matching '{device_spec}'. "
-            f"Available: {[d.name for d in devices if _supports_dir(d)]}"
+            f"Available: {[f'{d.name} ({d.hostapi})' for d in ranked]}"
         )
 
-    # Auto-detect by backend hint
-    for d in devices:
-        if not _supports_dir(d):
-            continue
+    # Auto-detect by backend hint with Host API priority
+    ranked = sorted(
+        (d for d in devices if _supports_dir(d)),
+        key=lambda d: (_hostapi_priority(d.hostapi), d.index),
+    )
+    for d in ranked:
         if backend == "e1da" and d.is_e1da_candidate:
             return d.index
         if backend == "loopback" and d.is_loopback_candidate:

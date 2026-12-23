@@ -2,14 +2,65 @@ import AudioToolbox
 import CoreAudio
 import Darwin
 import Foundation
-import Synchronization
 
-// Universal macOS 14.2+ (lock-free SPSC on macOS 15+) CoreAudio Tap & HAL Discovery CLI helper.
+// Universal macOS (arm64 + x86_64 Intel) CoreAudio Tap & HAL Discovery CLI helper.
+// - `list`: works on macOS 13.0+ (Intel & Apple Silicon)
+// - `capture` / `capture-multi`: lock-free SPSC ring works on macOS 14.2+ (Sonoma / Sequoia / Tahoe, Intel & Apple Silicon)
 // Subcommands:
 //   list
 //   capture --mode <global|process|device> [--pid N] [--bundle-id ID] [--device-uid UID]
 //           [--device-name SUBSTR] [--stream 0] [--duration 2.0] --output /path/to.wav
 //   capture-multi --spec-json /path/to/spec.json
+
+// MARK: - Lock-Free 64-bit Atomic Wrapper (macOS 13+ compatible on both x86_64 Intel & arm64)
+
+final class AtomicInt64Box: @unchecked Sendable {
+    private let ptr: UnsafeMutablePointer<Int64>
+
+    init(_ initial: Int64 = 0) {
+        self.ptr = UnsafeMutablePointer<Int64>.allocate(capacity: 1)
+        self.ptr.initialize(to: initial)
+    }
+
+    deinit {
+        ptr.deinitialize(count: 1)
+        ptr.deallocate()
+    }
+
+    @inline(__always)
+    func loadRelaxed() -> Int64 {
+        ptr.pointee
+    }
+
+    @inline(__always)
+    func loadAcquire() -> Int64 {
+        let v = ptr.pointee
+        OSMemoryBarrier()
+        return v
+    }
+
+    @inline(__always)
+    func storeRelaxed(_ value: Int64) {
+        ptr.pointee = value
+    }
+
+    @inline(__always)
+    func storeRelease(_ value: Int64) {
+        OSMemoryBarrier()
+        ptr.pointee = value
+    }
+
+    @inline(__always)
+    func addRelaxed(_ delta: Int64) {
+        _ = OSAtomicAdd64Barrier(delta, ptr)
+    }
+
+    @inline(__always)
+    @discardableResult
+    func compareAndSwap(expected: Int64, desired: Int64) -> Bool {
+        OSAtomicCompareAndSwap64Barrier(expected, desired, ptr)
+    }
+}
 
 struct DeviceEntry: Codable {
     let object_id: UInt32
@@ -177,7 +228,9 @@ func getScalarProperty<T>(
     )
     var value = defaultValue
     var size = UInt32(MemoryLayout<T>.size)
-    let status = AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, &value)
+    let status = withUnsafeMutableBytes(of: &value) { rawBuf in
+        AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, rawBuf.baseAddress!)
+    }
     return status == noErr ? value : defaultValue
 }
 
@@ -328,6 +381,9 @@ func enumerateDevices() -> [DeviceEntry] {
 }
 
 func enumerateProcesses() -> [ProcessEntry] {
+    guard #available(macOS 14.2, *) else {
+        return []
+    }
     let sysID = AudioObjectID(kAudioObjectSystemObject)
     let procIDs = getObjectIDList(sysID, selector: kAudioHardwarePropertyProcessObjectList)
     return procIDs.map { procID in
@@ -362,16 +418,15 @@ func resolveDevice(uid: String?, name: String?, devices: [DeviceEntry]) -> Devic
     return nil
 }
 
-// MARK: - Lock-Free SPSC Ring Buffer (Zero allocations & zero locks in RT IOProc)
+// MARK: - Lock-Free SPSC Ring Buffer (Zero allocations & zero locks in RT IOProc; macOS 13+ x86_64/arm64)
 
-@available(macOS 15.0, *)
 final class LockFreeSPSCRing: @unchecked Sendable {
     let capacity: Int // power of 2 in Floats
     let mask: Int
     private let storage: UnsafeMutablePointer<Float>
-    private let writePos = Atomic<Int>(0)
-    private let readPos = Atomic<Int>(0)
-    private let droppedSamples = Atomic<Int>(0)
+    private let writePos = AtomicInt64Box(0)
+    private let readPos = AtomicInt64Box(0)
+    private let droppedSamples = AtomicInt64Box(0)
 
     init(minFloats: Int) {
         var cap = 1
@@ -389,12 +444,12 @@ final class LockFreeSPSCRing: @unchecked Sendable {
 
     // Producer (RT IOProc): lock-free, wait-free, zero allocations
     func pushInterleaved(_ src: UnsafePointer<Float>, count: Int) -> Int {
-        let w = writePos.load(ordering: .relaxed)
-        let r = readPos.load(ordering: .acquiring)
+        let w = Int(writePos.loadRelaxed())
+        let r = Int(readPos.loadAcquire())
         let free = capacity - (w - r)
         let toWrite = min(count, free)
         if toWrite < count {
-            droppedSamples.wrappingAdd(count - toWrite, ordering: .relaxed)
+            droppedSamples.addRelaxed(Int64(count - toWrite))
         }
         if toWrite <= 0 { return 0 }
 
@@ -405,19 +460,18 @@ final class LockFreeSPSCRing: @unchecked Sendable {
         if rem > 0 {
             storage.update(from: src.advanced(by: firstPart), count: rem)
         }
-        writePos.store(w &+ toWrite, ordering: .releasing)
+        writePos.storeRelease(Int64(w &+ toWrite))
         return toWrite
     }
 
     // Producer (RT IOProc) for non-interleaved planar buffers
     func pushPlanar(_ lists: UnsafeMutableAudioBufferListPointer, frames: Int, channels: Int) -> Int {
-        let count = frames * channels
-        let w = writePos.load(ordering: .relaxed)
-        let r = readPos.load(ordering: .acquiring)
+        let w = Int(writePos.loadRelaxed())
+        let r = Int(readPos.loadAcquire())
         let freeFrames = (capacity - (w - r)) / max(channels, 1)
         let takeFrames = min(frames, freeFrames)
         if takeFrames < frames {
-            droppedSamples.wrappingAdd((frames - takeFrames) * channels, ordering: .relaxed)
+            droppedSamples.addRelaxed(Int64((frames - takeFrames) * channels))
         }
         if takeFrames <= 0 { return 0 }
 
@@ -433,14 +487,14 @@ final class LockFreeSPSCRing: @unchecked Sendable {
             }
         }
         let written = takeFrames * channels
-        writePos.store(w &+ written, ordering: .releasing)
+        writePos.storeRelease(Int64(w &+ written))
         return written
     }
 
     // Consumer (background disk writer thread)
     func pop(into dst: UnsafeMutablePointer<Float>, maxCount: Int) -> Int {
-        let r = readPos.load(ordering: .relaxed)
-        let w = writePos.load(ordering: .acquiring)
+        let r = Int(readPos.loadRelaxed())
+        let w = Int(writePos.loadAcquire())
         let avail = w - r
         let toRead = min(avail, maxCount)
         if toRead <= 0 { return 0 }
@@ -452,12 +506,12 @@ final class LockFreeSPSCRing: @unchecked Sendable {
         if rem > 0 {
             dst.advanced(by: firstPart).update(from: storage, count: rem)
         }
-        readPos.store(r &+ toRead, ordering: .releasing)
+        readPos.storeRelease(Int64(r &+ toRead))
         return toRead
     }
 
     func totalDropped(channels: Int) -> Int {
-        droppedSamples.load(ordering: .relaxed) / max(channels, 1)
+        Int(droppedSamples.loadRelaxed()) / max(channels, 1)
     }
 }
 
@@ -592,7 +646,7 @@ func segmentOutputPath(basePath: String, segIndex: Int, sampleRate: Double) -> S
 
 // MARK: - Active Single Tap Pipeline (Lock-free SPSC + Clock Anchor + Live SR Rollover)
 
-@available(macOS 15.0, *)
+@available(macOS 14.2, *)
 final class ActiveTapInstance: @unchecked Sendable {
     let probeID: String
     let mode: String
@@ -611,10 +665,10 @@ final class ActiveTapInstance: @unchecked Sendable {
     private var writerThread: Thread?
 
     private let ioQueue: DispatchQueue
-    private let runningFlag = Atomic<Bool>(false)
-    private let srChangedFlag = Atomic<Bool>(false)
-    private let firstHostTimeAtomic = Atomic<UInt64>(0)
-    private let capturedFramesAtomic = Atomic<Int>(0)
+    private let runningFlag = AtomicInt64Box(0)
+    private let srChangedFlag = AtomicInt64Box(0)
+    private let firstHostTimeAtomic = AtomicInt64Box(0)
+    private let capturedFramesAtomic = AtomicInt64Box(0)
     private var targetFrames: Int = Int.max
 
     private(set) var sampleRate: Double = 48000.0
@@ -649,8 +703,8 @@ final class ActiveTapInstance: @unchecked Sendable {
 
     func startSegment() throws {
         segIndex += 1
-        srChangedFlag.store(false, ordering: .relaxed)
-        firstHostTimeAtomic.store(0, ordering: .relaxed)
+        srChangedFlag.storeRelaxed(0)
+        firstHostTimeAtomic.storeRelaxed(0)
 
         var newTapID: AudioObjectID = kAudioObjectUnknown
         let createStatus = AudioHardwareCreateProcessTap(tapDesc, &newTapID)
@@ -693,7 +747,7 @@ final class ActiveTapInstance: @unchecked Sendable {
         } else {
             self.targetFrames = Int.max
         }
-        self.capturedFramesAtomic.store(0, ordering: .relaxed)
+        self.capturedFramesAtomic.storeRelaxed(0)
 
         // Build Aggregate Device with optional Clock Anchor to eliminate 48 kHz resampling & drift
         let aggUID = "com.sdm-lab-audio-mcp.agg.\(UUID().uuidString)"
@@ -745,7 +799,7 @@ final class ActiveTapInstance: @unchecked Sendable {
             )
             if AudioObjectGetPropertyData(newTapID, &a, 0, nil, &sz, &nextAsbd) == noErr {
                 if nextAsbd.mSampleRate > 0 && abs(nextAsbd.mSampleRate - currentSR) > 1.0 {
-                    self.srChangedFlag.store(true, ordering: .releasing)
+                    self.srChangedFlag.storeRelease(1)
                 }
             }
         }
@@ -759,7 +813,7 @@ final class ActiveTapInstance: @unchecked Sendable {
                 guard let self = self else { return }
                 let newSR = getScalarProperty(clkID, selector: kAudioDevicePropertyNominalSampleRate, defaultValue: currentSR)
                 if newSR > 0 && abs(newSR - currentSR) > 1.0 {
-                    self.srChangedFlag.store(true, ordering: .releasing)
+                    self.srChangedFlag.storeRelease(1)
                 }
             }
         }
@@ -771,7 +825,7 @@ final class ActiveTapInstance: @unchecked Sendable {
         let segPath = segmentOutputPath(basePath: baseOutputPath, segIndex: segIndex, sampleRate: self.sampleRate)
         let localWriter = try StreamingWavWriter(path: segPath, sampleRate: self.sampleRate, channels: self.channels)
         self.writer = localWriter
-        self.runningFlag.store(true, ordering: .releasing)
+        self.runningFlag.storeRelease(1)
 
         // Start background disk-draining thread
         let t = Thread { [weak self] in
@@ -784,7 +838,7 @@ final class ActiveTapInstance: @unchecked Sendable {
                     localWriter.appendFloats(scratch, count: got)
                     continue
                 }
-                guard let self = self, self.runningFlag.load(ordering: .acquiring) else {
+                guard let self = self, self.runningFlag.loadAcquire() != 0 else {
                     break
                 }
                 usleep(2_000)
@@ -809,19 +863,18 @@ final class ActiveTapInstance: @unchecked Sendable {
         var newProcID: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&newProcID, newAggID, ioQueue) { [weak self] _, inInputData, inInputTime, _, _ in
             guard let self = self else { return }
-            let cur = self.capturedFramesAtomic.load(ordering: .relaxed)
+            let cur = Int(self.capturedFramesAtomic.loadRelaxed())
             if cur >= localTarget { return }
 
             let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
             guard !list.isEmpty else { return }
 
-            if self.firstHostTimeAtomic.load(ordering: .relaxed) == 0 {
+            if self.firstHostTimeAtomic.loadRelaxed() == 0 {
                 let ht = inInputTime.pointee.mHostTime
                 let ns = ht > 0 ? hostTimeToNanos(ht) : hostTimeToNanos(mach_absolute_time())
-                _ = self.firstHostTimeAtomic.compareExchange(
+                self.firstHostTimeAtomic.compareAndSwap(
                     expected: 0,
-                    desired: ns,
-                    ordering: .releasing
+                    desired: Int64(bitPattern: ns)
                 )
             }
 
@@ -833,7 +886,7 @@ final class ActiveTapInstance: @unchecked Sendable {
                 let takeFrames = min(frames, localTarget - cur)
                 if takeFrames > 0 {
                     _ = localRing.pushInterleaved(ptr, count: takeFrames * ch)
-                    self.capturedFramesAtomic.store(cur + takeFrames, ordering: .relaxed)
+                    self.capturedFramesAtomic.storeRelaxed(Int64(cur + takeFrames))
                 }
             } else {
                 let ch = min(localChannels, list.count)
@@ -841,7 +894,7 @@ final class ActiveTapInstance: @unchecked Sendable {
                 let takeFrames = min(frames, localTarget - cur)
                 if takeFrames > 0 {
                     _ = localRing.pushPlanar(list, frames: takeFrames, channels: ch)
-                    self.capturedFramesAtomic.store(cur + takeFrames, ordering: .relaxed)
+                    self.capturedFramesAtomic.storeRelaxed(Int64(cur + takeFrames))
                 }
             }
         }
@@ -865,15 +918,15 @@ final class ActiveTapInstance: @unchecked Sendable {
     }
 
     var isSegmentDone: Bool {
-        capturedFramesAtomic.load(ordering: .relaxed) >= targetFrames
+        Int(capturedFramesAtomic.loadRelaxed()) >= targetFrames
     }
 
     var didSampleRateChange: Bool {
-        srChangedFlag.load(ordering: .acquiring)
+        srChangedFlag.loadAcquire() != 0
     }
 
     var firstHostTimeNs: UInt64 {
-        let cur = firstHostTimeAtomic.load(ordering: .acquiring)
+        let cur = UInt64(bitPattern: firstHostTimeAtomic.loadAcquire())
         return overallFirstHostTimeNs > 0 ? overallFirstHostTimeNs : cur
     }
 
@@ -883,14 +936,14 @@ final class ActiveTapInstance: @unchecked Sendable {
             _ = AudioDeviceDestroyIOProcID(aggDeviceID, p)
             procID = nil
         }
-        runningFlag.store(false, ordering: .releasing)
+        runningFlag.storeRelease(0)
         if let t = writerThread {
             while !t.isFinished { usleep(1_000) }
             writerThread = nil
         }
         if let w = writer {
             w.close()
-            let segStart = firstHostTimeAtomic.load(ordering: .acquiring)
+            let segStart = UInt64(bitPattern: firstHostTimeAtomic.loadAcquire())
             if overallFirstHostTimeNs == 0 { overallFirstHostTimeNs = segStart }
             let dropped = ring?.totalDropped(channels: channels) ?? 0
             totalDropped += dropped
@@ -936,7 +989,7 @@ final class ActiveTapInstance: @unchecked Sendable {
     }
 }
 
-@available(macOS 15.0, *)
+@available(macOS 14.2, *)
 func buildTapInstance(
     probeID: String,
     mode: String,
@@ -1038,7 +1091,7 @@ func buildTapInstance(
     )
 }
 
-@available(macOS 15.0, *)
+@available(macOS 14.2, *)
 func runCapture(args: [String]) {
     var mode = "global"
     var pidFilter: Int32?
@@ -1110,7 +1163,7 @@ func runCapture(args: [String]) {
     emitJSON(inst.buildPayload())
 }
 
-@available(macOS 15.0, *)
+@available(macOS 14.2, *)
 func runCaptureMulti(args: [String]) {
     var specPath = ""
     var i = 0
@@ -1269,16 +1322,16 @@ if cmd == "list" {
         )
     )
 } else if cmd == "capture" {
-    if #available(macOS 15.0, *) {
+    if #available(macOS 14.2, *) {
         runCapture(args: Array(cliArgs.dropFirst()))
     } else {
-        failJSON("Lock-free CoreAudio Tap capture requires macOS 15.0+", mode: "capture")
+        failJSON("Lock-free CoreAudio Tap capture requires macOS 14.2+ (Intel or Apple Silicon)", mode: "capture")
     }
 } else if cmd == "capture-multi" {
-    if #available(macOS 15.0, *) {
+    if #available(macOS 14.2, *) {
         runCaptureMulti(args: Array(cliArgs.dropFirst()))
     } else {
-        emitJSON(MultiCapturePayload(status: "error", common_start_host_time_ns: 0, results: [], error: "Requires macOS 15.0+"))
+        emitJSON(MultiCapturePayload(status: "error", common_start_host_time_ns: 0, results: [], error: "Requires macOS 14.2+ (Intel or Apple Silicon)"))
         exit(1)
     }
 } else {

@@ -7,17 +7,40 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-BackendType = Literal["loopback", "e1da", "coreaudio_tap", "dsp_tap", "multi_probe", "network_probe"]
+BackendType = Literal[
+    "loopback",
+    "e1da",
+    "coreaudio_tap",
+    "linux_tap",
+    "windows_tap",
+    "dsp_tap",
+    "multi_probe",
+    "network_probe",
+]
 SourceMode = Literal["synthetic", "music_app_live"]
 StatusType = Literal["ok", "warn", "fail", "error"]
 SeverityType = Literal["info", "warn", "critical"]
 
 ProbeSourceType = Literal[
+    # Platform-neutral aliases (auto-dispatched to macOS CoreAudio / Linux PipeWire-Pulse-ALSA / Windows WASAPI)
+    "audio_input",
+    "process_tap",
+    "device_tap",
+    "global_tap",
+    # macOS (Apple Silicon arm64 & Intel x86_64)
     "coreaudio_input",
-    "e1da_adc",
     "coreaudio_process_tap",
     "coreaudio_device_tap",
     "coreaudio_global_tap",
+    # Linux native
+    "pipewire_tap",
+    "pulseaudio_tap",
+    "alsa_capture",
+    # Windows 10/11 native
+    "wasapi_loopback",
+    "wasapi_process_tap",
+    # Hardware ADC, internal DSP taps, & networked probes (all OSes)
+    "e1da_adc",
     "dsp_tap_pipe",
     "dsp_tap_shm",
     "dsp_tap_file",

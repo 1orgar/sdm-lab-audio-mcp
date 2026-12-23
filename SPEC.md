@@ -1,6 +1,6 @@
-# SDM Lab Audio MCP — Technical Specification (`v0.4.0`)
+# SDM Lab Audio MCP — Technical Specification (`v0.5.0`)
 
-`sdm-lab-audio-mcp` ([sdm-lab.org](https://sdm-lab.org)) is a standalone macOS Model Context Protocol (MCP) server for automated audio & DSP pipeline verification across software loopback, native CoreAudio taps, internal DSP shared-memory/pipe/file taps, networked `http_stream` / `sdm_ctl_remote` probes, and high-resolution Hardware-in-the-Loop ADCs (`E1DA Cosmos ADC` / `ADCiso` / `ADC DM`).
+`sdm-lab-audio-mcp` ([sdm-lab.org](https://sdm-lab.org)) is a standalone cross-platform Model Context Protocol (MCP) server for automated audio & DSP pipeline verification across **macOS (Apple Silicon `arm64` & Intel `x86_64`)**, **Linux (PipeWire / PulseAudio / headless ALSA)**, and **Windows 10/11 (WASAPI / ASIO)** — spanning software loopback, native OS system/process audio taps, internal DSP shared-memory/pipe/file taps, networked `http_stream` / `sdm_ctl_remote` probes, and high-resolution Hardware-in-the-Loop ADCs (`E1DA Cosmos ADC` / `ADCiso` / `ADC DM`).
 
 ---
 
@@ -8,13 +8,13 @@
 
 1. **Unified Response Contract (`LabResponse`):**
    Every tool returns a validated Pydantic v2 JSON payload with consistent top-level keys:
-   `status` (`ok | warn | fail | error`), `profile`, `backend` (`loopback | e1da | coreaudio_tap | dsp_tap | network_probe | multi_probe`), `sample_rate`, `source_mode` (`synthetic | music_app_live`), `metrics`, `anomalies`, `artifact_path`, `artifacts`, `error`, `timestamp_utc`.
+   `status` (`ok | warn | fail | error`), `profile`, `backend` (`loopback | e1da | coreaudio_tap | linux_tap | windows_tap | dsp_tap | network_probe | multi_probe`), `sample_rate`, `source_mode` (`synthetic | music_app_live`), `metrics`, `anomalies`, `artifact_path`, `artifacts`, `error`, `timestamp_utc`.
 2. **Zero Raw Buffers in LLM Context:**
    A strict Pydantic validator rejects `np.ndarray` objects and numeric sequences longer than `64` entries inside `metrics`. Raw captures and full-resolution STFT grids are persisted on disk (`WAV`, `PNG`, `JSON`, optional `NPY`/`NPZ`); LLM-facing tables (`time_band_grid_dbfs`, `bit_toggle_probability`, `gain_reduction_trace_db`, `summary_table`) are strictly bounded `≤ 60` rows and accompanied by top-25 severity-ranked anomalies.
 3. **Asynchronous Clock Resilience (`DAC -> ADC`):**
    Spectral analysis uses exact 7-term Blackman-Harris windowing (`< -180 dB` sidelobes), Parseval-calibrated mean-square bin power, log-parabolic sub-bin peak interpolation, and main-lobe energy integration so non-coherent clock ratios produce accurate THD, SINAD, ENOB, and IMD measurements.
-4. **Universal Multi-Point Probing (`ProbeRegistry`):**
-   Ten source types (`coreaudio_process_tap`, `coreaudio_device_tap`, `coreaudio_global_tap`, `coreaudio_input`, `e1da_adc`, `dsp_tap_shm`, `dsp_tap_pipe`, `dsp_tap_file`, `http_stream`, `sdm_ctl_remote`) can be attached in signal-chain order (`order`) and captured simultaneously.
+4. **Universal Cross-Platform Multi-Point Probing (`ProbeRegistry`):**
+   Nineteen source types — platform-neutral aliases (`audio_input`, `process_tap`, `device_tap`, `global_tap`), macOS native (`coreaudio_process_tap`, `coreaudio_device_tap`, `coreaudio_global_tap`, `coreaudio_input`), Linux native (`pipewire_tap`, `pulseaudio_tap`, `alsa_capture`), Windows native (`wasapi_loopback`, `wasapi_process_tap`), hardware (`e1da_adc`), real-time DSP (`dsp_tap_shm`, `dsp_tap_pipe`, `dsp_tap_file`), and networked (`http_stream`, `sdm_ctl_remote`) — can be attached in signal-chain order (`order`) and captured simultaneously.
 5. **High-Sample-Rate & Native DSD / DoP Support:**
    Full precision up to `768 kHz` PCM (`384 kHz` Nyquist) plus automatic `DoP` (`0x05 / 0xFA`) unpacking (`sr_dsd = sr_pcm * 16`), Sony `.dsf`, Philips `.dff` (DSDIFF), raw `dsd_u32_be`/`dsd_u32_le`, 1-bit ΣΔ stability metrics, DoP word-level container auditing, and `35 kHz` (`> 140 dB @ > 70 kHz`) multi-stage linear-phase FIR demodulation.
 6. **Tool-Signed Visual Diagnostics:**
@@ -33,7 +33,8 @@ sdm-lab-audio-mcp/
 ├── config/
 │   └── profiles.example.json
 ├── native/
-│   └── macos_coreaudio_tap.swift         # Native macOS 14.2+/15+ CoreAudio HAL/Tap CLI (list, capture, capture-multi)
+│   ├── macos_coreaudio_tap.swift         # Universal2 (arm64 + Intel x86_64) macOS 13.0+/14.2+ CoreAudio HAL/Tap CLI
+│   └── windows_wasapi_tap.cpp            # Native Windows 10 (2004+)/11 C++17 WASAPI Device & Process Loopback CLI
 ├── examples/
 │   ├── README.md
 │   ├── generate_examples.py              # Reproducible visual gallery generator
@@ -47,13 +48,15 @@ sdm-lab-audio-mcp/
 │   ├── server.py                         # MCP stdio entrypoint (37 tools; mcp 2.x MCPServer & 1.x FastMCP compatible)
 │   ├── models.py                         # Pydantic schemas & anti-raw-array validators
 │   ├── audio/
-│   │   ├── devices.py                    # CoreAudio / PortAudio enumeration & capability checks
-│   │   ├── macos_tap.py                  # Python bridge for native/macos_coreaudio_tap.swift
+│   │   ├── devices.py                    # Cross-OS PortAudio enumeration & Host API priority (ASIO>WASAPI, JACK>PipeWire>ALSA)
+│   │   ├── macos_tap.py                  # Python bridge for Universal2 native/macos_coreaudio_tap.swift
+│   │   ├── linux_tap.py                  # PipeWire (pw-dump/pw-record), PulseAudio (pactl/parec), local /proc/asound + arecord
+│   │   ├── windows_tap.py                # Python bridge for native/windows_wasapi_tap.cpp (auto-build or prebuilt .exe)
 │   │   ├── dsd.py                        # DoP 0x05/0xFA unpack & audit, .dsf, .dff, DSD_U32, FIR demodulator, 1-bit stability
-│   │   ├── probes.py                     # 10-source probe engine, 64-byte SDMP v1 SHM ring + C/Swift/Rust templates, HTTP/sdm-ctl
+│   │   ├── probes.py                     # 19-source probe engine, 64-byte SDMP v1 POSIX+Win32 SHM ring, TCP/UDP/FIFO/Unix, HTTP/sdm-ctl
 │   │   ├── capture.py                    # Loopback/E1DA backends, artifact persistence, LabState
 │   │   ├── generator.py                  # Double-precision sine, 997Hz, CCIF, SMPTE, log-sweep, multitone
-│   │   └── coreaudio_watch.py            # Non-blocking CoreAudio SR & Music.app state watcher
+│   │   └── coreaudio_watch.py            # Non-blocking media & SR watcher (macOS Music.app, Linux MPRIS2, Windows WinRT SMTC)
 │   ├── dsp/
 │   │   ├── windowing.py                  # BH7, Kaiser, Hann, Parseval rFFT, sub-bin peak interpolation
 │   │   ├── metrics.py                    # THD, THD+N, SNR, SINAD, ENOB, SDM OOB shaping, DSD stability, CCIF/SMPTE IMD
@@ -83,16 +86,25 @@ sdm-lab-audio-mcp/
     ├── test_track_monitor_synthetic.py
     ├── test_models_contract.py
     ├── test_probes_and_spectrograms.py
-    └── test_roadmap_v2.py
+    ├── test_roadmap_v2.py
+    └── test_cross_platform.py
 ```
 
 ---
 
-## 3. Native macOS CoreAudio Tap Helper (`native/macos_coreaudio_tap.swift`)
+## 3. Native OS Audio Tap Helpers (macOS Universal2, Linux, Windows)
 
-- **`list`:** Queries CoreAudio HAL devices (`object_id`, `uid`, `name`, `nominal_sample_rate`, `input_channels`, `output_channels`, `output_streams`, `transport_type`, `hog_pid`, `is_alive`, `is_running`, `is_non_mixable`, `stream_format_summary`, `tap_capable`) and active CoreAudio client processes (`object_id`, `pid`, `bundle_id`, `is_running_output`).
-- **`capture`:** Pre-flight rejects `Exclusive Hog` / `Non-Mixable Integer` targets; supports stream-scoped process taps with `kAudioAggregateDeviceClockDeviceKey`; lock-free SPSC disk writer; live SR-change segmentation into `segments[]`.
-- **`capture-multi`:** Launches `≥ 2` taps in a single process, anchors `inInputTime->mHostTime` on first callback, and trims leading frames to `max(first_host_time_ns)` for `< 1` sample cross-probe hardware alignment.
+### A. macOS Apple Silicon (`arm64`) & Intel (`x86_64`) (`native/macos_coreaudio_tap.swift`)
+- Compiled as a **Universal2** (`lipo`) binary targeting `macosx13.0+` with custom lock-free `AtomicInt64Box` (`OSMemoryBarrier` / `OSAtomic*64Barrier`) — zero dependency on macOS 15 `Synchronization`.
+- **`list` (macOS 13.0+):** Queries CoreAudio HAL devices (`object_id`, `uid`, `name`, `nominal_sample_rate`, `input_channels`, `output_channels`, `output_streams`, `transport_type`, `hog_pid`, `is_alive`, `is_running`, `is_non_mixable`, `stream_format_summary`, `tap_capable`) and active CoreAudio client processes (macOS 14.2+).
+- **`capture` (macOS 14.2+):** Pre-flight rejects `Exclusive Hog` / `Non-Mixable Integer` targets; supports stream-scoped process taps with `kAudioAggregateDeviceClockDeviceKey`; lock-free SPSC disk writer; live SR-change segmentation into `segments[]`.
+- **`capture-multi` (macOS 14.2+):** Launches `≥ 2` taps in a single process, anchors `inInputTime->mHostTime` on first callback, and trims leading frames to `max(first_host_time_ns)` for `< 1` sample cross-probe hardware alignment.
+
+### B. Linux PipeWire, PulseAudio & Headless ALSA (`src/sdm_lab_audio_mcp/audio/linux_tap.py`)
+- Auto-discovers PipeWire (`pw-dump` -> `pw-record`), PulseAudio (`pactl -f json` -> `parec`), and local ALSA (`/proc/asound/card*/pcm*/sub*/hw_params` + `status` -> `arecord`) with zero extra Python packages.
+
+### C. Windows 10 (2004+) & Windows 11 WASAPI (`native/windows_wasapi_tap.cpp`)
+- Self-contained C++17 CLI helper (`ole32.lib mmdevapi.lib uuid.lib`) supporting `list` (render/capture endpoints + active `IAudioSessionManager2` session PIDs) and `capture` (shared `AUDCLNT_STREAMFLAGS_LOOPBACK` for global/device + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` for per-process tree loopback, plus `--stdin-stop` graceful WAV flush).
 
 ---
 

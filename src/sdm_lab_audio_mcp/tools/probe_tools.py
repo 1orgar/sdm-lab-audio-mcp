@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,16 @@ import numpy as np
 from sdm_lab_audio_mcp.audio.capture import LabState, load_audio_file, save_artifacts
 from sdm_lab_audio_mcp.audio.devices import list_audio_devices as _list_portaudio_devices
 from sdm_lab_audio_mcp.audio.dsd import is_1bit_bipolar_dsd
+from sdm_lab_audio_mcp.audio.linux_tap import discover_linux_targets
 from sdm_lab_audio_mcp.audio.macos_tap import discover_coreaudio_targets
-from sdm_lab_audio_mcp.audio.probes import MultiProbeSession, generate_sdmp_header_template
+from sdm_lab_audio_mcp.audio.probes import (
+    LINUX_TAP_TYPES,
+    WINDOWS_TAP_TYPES,
+    MultiProbeSession,
+    generate_sdmp_header_template,
+    resolve_effective_source_type,
+)
+from sdm_lab_audio_mcp.audio.windows_tap import discover_windows_targets
 from sdm_lab_audio_mcp.dsp.glitches import detect_digital_clipping
 from sdm_lab_audio_mcp.dsp.probe_compare import compare_probe_captures
 from sdm_lab_audio_mcp.dsp.spectrogram import (
@@ -57,13 +66,18 @@ def _probe_error(state: LabState, code: str, message: str, hint: str | None = No
 
 
 def _backend_for_source_type(source_type: ProbeSourceType) -> Any:
-    if source_type == "e1da_adc":
+    eff = resolve_effective_source_type(source_type)
+    if eff == "e1da_adc":
         return "e1da"
-    if source_type in ("coreaudio_process_tap", "coreaudio_device_tap", "coreaudio_global_tap"):
+    if eff in ("coreaudio_process_tap", "coreaudio_device_tap", "coreaudio_global_tap"):
         return "coreaudio_tap"
-    if source_type in ("dsp_tap_pipe", "dsp_tap_shm", "dsp_tap_file"):
+    if eff in LINUX_TAP_TYPES:
+        return "linux_tap"
+    if eff in WINDOWS_TAP_TYPES:
+        return "windows_tap"
+    if eff in ("dsp_tap_pipe", "dsp_tap_shm", "dsp_tap_file"):
         return "dsp_tap"
-    if source_type in ("http_stream", "sdm_ctl_remote"):
+    if eff in ("http_stream", "sdm_ctl_remote"):
         return "network_probe"
     return "loopback"
 
@@ -73,16 +87,31 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
 
     @mcp.tool()
     def discover_probe_targets(active_processes_only: bool = False) -> LabResponse:
-        """Discover all tappable macOS audio-chain sources (including Hog/Non-Mixable state, UIDs, processes, and attached probes)."""
+        """Discover all tappable audio-chain sources on macOS (arm64/Intel CoreAudio + Hog/Non-Mixable), Linux (PipeWire/PulseAudio/ALSA), & Windows (WASAPI)."""
         p = state.active_profile
-        coreaudio = discover_coreaudio_targets()
+        sys_name = platform.system()
+        arch = platform.machine()
+
+        if sys_name == "Darwin":
+            native = discover_coreaudio_targets()
+            native_backend = "coreaudio"
+        elif sys_name == "Linux":
+            native = discover_linux_targets()
+            native_backend = native.get("backend") or "alsa"
+        elif sys_name == "Windows":
+            native = discover_windows_targets()
+            native_backend = native.get("backend") or "wasapi"
+        else:
+            native = {"available": False, "process_tap_supported": False, "devices": [], "processes": [], "error": f"Unsupported OS: {sys_name}"}
+            native_backend = "portaudio"
+
         try:
             pa_devs = _list_portaudio_devices()
         except Exception:
             pa_devs = []
 
-        ca_devices = coreaudio.get("devices", [])
-        ca_procs = coreaudio.get("processes", [])
+        ca_devices = native.get("devices", [])
+        ca_procs = native.get("processes", [])
         if active_processes_only:
             ca_procs = [pr for pr in ca_procs if pr.is_running_output]
 
@@ -91,23 +120,39 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
         procs_out = [pr.model_dump() for pr in ca_procs[:48]]
 
         metrics: dict[str, Any] = {
-            "coreaudio_tap_available": bool(coreaudio.get("available")),
-            "process_tap_supported": bool(coreaudio.get("process_tap_supported")),
-            "macos_version": coreaudio.get("macos_version"),
-            "coreaudio_error": coreaudio.get("error"),
+            "platform": sys_name,
+            "arch": arch,
+            "native_tap_backend": native_backend,
+            "native_tap_available": bool(native.get("available")),
+            "coreaudio_tap_available": bool(native.get("available")) if sys_name == "Darwin" else False,
+            "process_tap_supported": bool(native.get("process_tap_supported")),
+            "os_version": native.get("macos_version") or native.get("os_version") or platform.platform(),
+            "macos_version": native.get("macos_version") if sys_name == "Darwin" else None,
+            "native_error": native.get("error"),
+            "coreaudio_error": native.get("error") if sys_name == "Darwin" else None,
             "tappable_output_devices": output_devices,
             "coreaudio_input_devices": input_devices,
+            "alsa_local_hw_params": native.get("alsa_local_hw_params")[:32] if native.get("alsa_local_hw_params") else None,
             "portaudio_input_candidates": [
                 d.model_dump() for d in pa_devs if d.max_input_channels > 0
             ][:32],
             "audio_processes": procs_out,
             "attached_probes": [pr.model_dump() for pr in state.probes.list_ordered(enabled_only=False)],
             "supported_source_types": [
+                "audio_input",
+                "process_tap",
+                "device_tap",
+                "global_tap",
                 "coreaudio_input",
-                "e1da_adc",
                 "coreaudio_process_tap",
                 "coreaudio_device_tap",
                 "coreaudio_global_tap",
+                "pipewire_tap",
+                "pulseaudio_tap",
+                "alsa_capture",
+                "wasapi_loopback",
+                "wasapi_process_tap",
+                "e1da_adc",
                 "dsp_tap_pipe",
                 "dsp_tap_shm",
                 "dsp_tap_file",
@@ -116,7 +161,7 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
             ],
         }
         return LabResponse(
-            status="ok" if coreaudio.get("available") else "warn",
+            status="ok" if (native.get("available") or pa_devs) else "warn",
             profile=p.name,
             backend="multi_probe",
             sample_rate=p.sample_rate,
@@ -149,25 +194,32 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
         if not probe_id or not probe_id.strip():
             return _probe_error(state, "INVALID_PROBE_ID", "probe_id must be a non-empty string.")
 
-        if source_type == "coreaudio_process_tap" and process_pid is None and not bundle_id:
+        if source_type in ("coreaudio_process_tap", "process_tap") and process_pid is None and not bundle_id:
             return _probe_error(
                 state,
                 "MISSING_PROCESS_TARGET",
-                "coreaudio_process_tap requires either process_pid or bundle_id.",
-                hint="Call discover_probe_targets() to list active CoreAudio process PIDs and bundle IDs.",
+                f"{source_type} requires either process_pid or bundle_id.",
+                hint="Call discover_probe_targets() to list active audio process PIDs and names.",
             )
-        if source_type == "coreaudio_device_tap" and not device:
+        if source_type == "wasapi_process_tap" and process_pid is None:
+            return _probe_error(
+                state,
+                "MISSING_PROCESS_TARGET",
+                "wasapi_process_tap requires process_pid (target Windows PID).",
+                hint="Call discover_probe_targets() to inspect active WASAPI audio session PIDs.",
+            )
+        if source_type in ("coreaudio_device_tap", "device_tap") and not device:
             return _probe_error(
                 state,
                 "MISSING_DEVICE_TARGET",
-                "coreaudio_device_tap requires 'device' (CoreAudio UID or device name substring).",
+                f"{source_type} requires 'device' (device UID/ID or name substring).",
                 hint="Call discover_probe_targets() to inspect tappable_output_devices.",
             )
         if source_type in ("dsp_tap_pipe", "dsp_tap_shm", "dsp_tap_file", "http_stream", "sdm_ctl_remote") and not endpoint:
             return _probe_error(
                 state,
                 "MISSING_ENDPOINT",
-                f"{source_type} requires 'endpoint' (file path, FIFO, unix://, udp://host:port, shm:///name, or http://...).",
+                f"{source_type} requires 'endpoint' (file path, FIFO, tcp://host:port, unix://, udp://host:port, shm:///name, or http://...).",
             )
         if source_type == "dsp_tap_pipe" and sample_rate is None:
             return _probe_error(

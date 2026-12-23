@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
 import select
 import socket
 import struct
@@ -40,11 +41,13 @@ from sdm_lab_audio_mcp.audio.dsd import (
     read_dff,
     read_dsf,
 )
+from sdm_lab_audio_mcp.audio.linux_tap import LinuxTapRecorder, capture_linux_tap
 from sdm_lab_audio_mcp.audio.macos_tap import (
     CoreAudioTapRecorder,
     capture_coreaudio_tap,
     capture_coreaudio_taps_multi,
 )
+from sdm_lab_audio_mcp.audio.windows_tap import WindowsTapRecorder, capture_windows_tap
 from sdm_lab_audio_mcp.dsp.windowing import ensure_2d
 from sdm_lab_audio_mcp.models import (
     CoreAudioEvent,
@@ -102,6 +105,24 @@ SHM_NAME_TO_DTYPE_CODE: dict[str, int] = {
 COREAUDIO_TAP_TYPES = frozenset(
     {"coreaudio_process_tap", "coreaudio_device_tap", "coreaudio_global_tap"}
 )
+LINUX_TAP_TYPES = frozenset({"pipewire_tap", "pulseaudio_tap", "alsa_capture"})
+WINDOWS_TAP_TYPES = frozenset({"wasapi_loopback", "wasapi_process_tap"})
+GENERIC_TAP_TYPES = frozenset({"process_tap", "device_tap", "global_tap"})
+
+
+def resolve_effective_source_type(source_type: str) -> str:
+    """Resolve platform-neutral aliases (audio_input, process_tap, device_tap, global_tap) for the current OS."""
+    if source_type == "audio_input":
+        return "coreaudio_input"
+    if source_type in GENERIC_TAP_TYPES:
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            return f"coreaudio_{source_type}"
+        if sys_name == "Linux":
+            return "pipewire_tap"
+        if sys_name == "Windows":
+            return "wasapi_process_tap" if source_type == "process_tap" else "wasapi_loopback"
+    return source_type
 
 
 def _normalize_shm_name(endpoint: str) -> str:
@@ -455,7 +476,30 @@ def _capture_from_dsp_pipe(
                     continue
         finally:
             sock.close()
+    elif ep.startswith("tcp://"):
+        host_port = ep[len("tcp://") :]
+        host, port_str = host_port.rsplit(":", 1)
+        host = host or "127.0.0.1"
+        port = int(port_str)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(3.0)
+        sock.connect((host, port))
+        sock.settimeout(0.1)
+        try:
+            while not _should_stop():
+                try:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    total_bytes += len(data)
+                except TimeoutError:
+                    continue
+        finally:
+            sock.close()
     elif ep.startswith("unix://"):
+        if not hasattr(socket, "AF_UNIX"):
+            raise RuntimeError("unix:// sockets are unavailable on this OS; use tcp://host:port or udp://host:port.")
         sock_path = ep[len("unix://") :]
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(2.0)
@@ -474,6 +518,10 @@ def _capture_from_dsp_pipe(
         finally:
             sock.close()
     else:
+        if not hasattr(os, "O_NONBLOCK"):
+            raise RuntimeError(
+                "POSIX Named FIFO capture requires macOS/Linux. On Windows, use tcp://host:port, udp://host:port, or dsp_tap_shm."
+            )
         fifo_path = Path(ep).expanduser()
         if not fifo_path.exists():
             raise FileNotFoundError(f"DSP tap FIFO not found: {fifo_path}")
@@ -750,21 +798,28 @@ def generate_sdmp_header_template(language: str = "c") -> dict[str, Any]:
     lang = language.lower().strip()
     if lang == "c":
         filename = "sdm_probe_shm.h"
-        code = """/* sdm_probe_shm.h — SDMP v1 Lock-Free POSIX Shared Memory Probe Ring (64-byte header)
+        code = """/* sdm_probe_shm.h — SDMP v1 Cross-Platform Lock-Free Shared Memory Probe Ring (64-byte header)
  * Compatible with sdm-lab-audio-mcp `dsp_tap_shm` (`shm:///sdm_probe_<name>`).
+ * Supports macOS (arm64 & Intel x86_64), Linux (POSIX shm_open), & Windows (CreateFileMappingA).
  * Zero syscalls or allocations in the real-time audio callback!
  */
 #ifndef SDM_PROBE_SHM_H
 #define SDM_PROBE_SHM_H
 
-#include <fcntl.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <unistd.h>
+
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <stdatomic.h>
+#  include <sys/mman.h>
+#  include <unistd.h>
+#endif
 
 #define SDMP_MAGIC          0x53444D50u /* 'SDMP' little-endian */
 #define SDMP_VERSION        1u
@@ -777,6 +832,21 @@ typedef enum {
     SDMP_DTYPE_DSD_U32   = 5,
 } sdmp_dtype_t;
 
+#if defined(_MSC_VER)
+#  pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t dtype_code;
+    uint64_t capacity_frames;
+    volatile int64_t write_frame_cursor;
+    volatile int64_t stream_generation;
+    uint8_t  reserved[24];
+} sdmp_header_t;
+#  pragma pack(pop)
+#else
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint32_t version;
@@ -784,15 +854,29 @@ typedef struct __attribute__((packed)) {
     uint16_t channels;
     uint16_t dtype_code;
     uint64_t capacity_frames;
+#  if defined(_WIN32)
+    volatile int64_t write_frame_cursor;
+    volatile int64_t stream_generation;
+#  else
     _Atomic uint64_t write_frame_cursor;
     _Atomic uint64_t stream_generation;
+#  endif
     uint8_t  reserved[24];
 } sdmp_header_t;
+#endif
 
+#if defined(__cplusplus)
+static_assert(sizeof(sdmp_header_t) == 64, "SDMP v1 header must be exactly 64 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(sdmp_header_t) == 64, "SDMP v1 header must be exactly 64 bytes");
+#endif
 
 typedef struct {
+#if defined(_WIN32)
+    HANDLE         map_handle;
+#else
     int            fd;
+#endif
     size_t         mapped_bytes;
     size_t         frame_bytes;
     sdmp_header_t *hdr;
@@ -813,17 +897,30 @@ static inline int sdmp_writer_open(
     uint64_t capacity_frames
 ) {
     memset(w, 0, sizeof(*w));
-    snprintf(w->shm_name, sizeof(w->shm_name), "/%s", (name[0] == '/') ? name + 1 : name);
     w->frame_bytes = sdmp_sample_bytes(dtype_code) * (size_t)channels;
     w->mapped_bytes = sizeof(sdmp_header_t) + (size_t)capacity_frames * w->frame_bytes;
 
+#if defined(_WIN32)
+    const char *bare = (name[0] == '/') ? name + 1 : name;
+    snprintf(w->shm_name, sizeof(w->shm_name), "%s", bare);
+    w->map_handle = CreateFileMappingA(
+        INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+        (DWORD)((uint64_t)w->mapped_bytes >> 32),
+        (DWORD)((uint64_t)w->mapped_bytes & 0xFFFFFFFFu),
+        w->shm_name
+    );
+    if (!w->map_handle) return -1;
+    void *ptr = MapViewOfFile(w->map_handle, FILE_MAP_ALL_ACCESS, 0, 0, w->mapped_bytes);
+    if (!ptr) { CloseHandle(w->map_handle); w->map_handle = NULL; return -3; }
+#else
+    snprintf(w->shm_name, sizeof(w->shm_name), "/%s", (name[0] == '/') ? name + 1 : name);
     shm_unlink(w->shm_name);
     w->fd = shm_open(w->shm_name, O_CREAT | O_RDWR, 0666);
     if (w->fd < 0) return -1;
     if (ftruncate(w->fd, (off_t)w->mapped_bytes) != 0) { close(w->fd); return -2; }
-
     void *ptr = mmap(NULL, w->mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, w->fd, 0);
     if (ptr == MAP_FAILED) { close(w->fd); return -3; }
+#endif
 
     w->hdr  = (sdmp_header_t *)ptr;
     w->ring = (uint8_t *)ptr + sizeof(sdmp_header_t);
@@ -834,8 +931,13 @@ static inline int sdmp_writer_open(
     w->hdr->channels = channels;
     w->hdr->dtype_code = dtype_code;
     w->hdr->capacity_frames = capacity_frames;
+#if defined(_WIN32)
+    InterlockedExchange64(&w->hdr->write_frame_cursor, 0);
+    InterlockedExchange64(&w->hdr->stream_generation, 1);
+#else
     atomic_store_explicit(&w->hdr->write_frame_cursor, 0u, memory_order_relaxed);
     atomic_store_explicit(&w->hdr->stream_generation, 1u, memory_order_release);
+#endif
     return 0;
 }
 
@@ -843,7 +945,11 @@ static inline int sdmp_writer_open(
 static inline void sdmp_writer_push_rt(sdmp_writer_t *w, const void *frames, uint64_t n_frames) {
     if (!w->hdr || n_frames == 0) return;
     uint64_t cap = w->hdr->capacity_frames;
+#if defined(_WIN32)
+    uint64_t cur = (uint64_t)InterlockedCompareExchange64(&w->hdr->write_frame_cursor, 0, 0);
+#else
     uint64_t cur = atomic_load_explicit(&w->hdr->write_frame_cursor, memory_order_relaxed);
+#endif
     uint64_t idx = cur % cap;
     uint64_t first = (n_frames < (cap - idx)) ? n_frames : (cap - idx);
     const uint8_t *src = (const uint8_t *)frames;
@@ -853,21 +959,37 @@ static inline void sdmp_writer_push_rt(sdmp_writer_t *w, const void *frames, uin
     if (rem > 0) {
         memcpy(w->ring, src + first * w->frame_bytes, (size_t)(rem * w->frame_bytes));
     }
+#if defined(_WIN32)
+    MemoryBarrier();
+    InterlockedExchange64(&w->hdr->write_frame_cursor, (int64_t)(cur + n_frames));
+#else
     atomic_store_explicit(&w->hdr->write_frame_cursor, cur + n_frames, memory_order_release);
+#endif
 }
 
 static inline void sdmp_writer_bump_generation(sdmp_writer_t *w, uint32_t new_sample_rate) {
     if (!w->hdr) return;
     if (new_sample_rate > 0) w->hdr->sample_rate = new_sample_rate;
+#if defined(_WIN32)
+    InterlockedIncrement64(&w->hdr->stream_generation);
+#else
     atomic_fetch_add_explicit(&w->hdr->stream_generation, 1u, memory_order_release);
+#endif
 }
 
 static inline void sdmp_writer_close(sdmp_writer_t *w, int unlink_shm) {
+#if defined(_WIN32)
+    (void)unlink_shm;
+    if (w->hdr) UnmapViewOfFile(w->hdr);
+    if (w->map_handle) CloseHandle(w->map_handle);
+    memset(w, 0, sizeof(*w));
+#else
     if (w->hdr) munmap(w->hdr, w->mapped_bytes);
     if (w->fd >= 0) close(w->fd);
     if (unlink_shm && w->shm_name[0]) shm_unlink(w->shm_name);
     memset(w, 0, sizeof(*w));
     w->fd = -1;
+#endif
 }
 
 #endif /* SDM_PROBE_SHM_H */
@@ -1037,7 +1159,9 @@ def capture_single_probe_with_meta(
     artifact_dir: Path | None = None,
 ) -> tuple[np.ndarray, int, str, dict[str, Any]]:
     """Capture audio synchronously from any ProbeConfig -> (samples, sample_rate, encoding, extra_meta)."""
-    st = probe.source_type
+    orig_st = probe.source_type
+    st = resolve_effective_source_type(orig_st)
+
     if st in ("coreaudio_input", "e1da_adc"):
         sd = _import_sounddevice()
         backend_hint = "e1da" if st == "e1da_adc" else "loopback"
@@ -1092,6 +1216,64 @@ def capture_single_probe_with_meta(
         }
         return ensure_2d(data), int(sr_read), "pcm", extra
 
+    if st in LINUX_TAP_TYPES:
+        backend_hint = (
+            "auto"
+            if orig_st in GENERIC_TAP_TYPES
+            else ("pipewire" if st == "pipewire_tap" else ("pulseaudio" if st == "pulseaudio_tap" else "alsa"))
+        )
+        if orig_st == "process_tap" or (probe.process_pid is not None or probe.bundle_id):
+            l_mode = "process"
+        elif orig_st == "device_tap" or probe.device is not None:
+            l_mode = "device"
+        else:
+            l_mode = "global"
+        tmp_wav_l: Path | None = None
+        if artifact_dir is not None:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            tmp_wav_l = artifact_dir / f"_ltap_{probe.probe_id}_{uuid.uuid4().hex[:8]}.wav"
+        payload_l = capture_linux_tap(
+            mode=l_mode,
+            duration_s=duration_s,
+            output_wav=tmp_wav_l,
+            sample_rate=int(probe.sample_rate or 48000),
+            channels=int(probe.channels),
+            pid=probe.process_pid,
+            bundle_id=probe.bundle_id,
+            device=str(probe.device) if probe.device is not None else None,
+            backend=backend_hint,
+        )
+        wav_path_l = Path(payload_l["output_wav"])
+        try:
+            data_l, sr_l = sf.read(str(wav_path_l), dtype="float64", always_2d=True)
+        finally:
+            if tmp_wav_l is not None and wav_path_l.exists():
+                wav_path_l.unlink(missing_ok=True)
+        return ensure_2d(data_l), int(sr_l), "pcm", {"linux_backend": payload_l.get("backend")}
+
+    if st in WINDOWS_TAP_TYPES:
+        w_mode = "process" if st == "wasapi_process_tap" else ("device" if probe.device is not None else "global")
+        tmp_wav_w: Path | None = None
+        if artifact_dir is not None:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            tmp_wav_w = artifact_dir / f"_wtap_{probe.probe_id}_{uuid.uuid4().hex[:8]}.wav"
+        dev_uid_w, dev_name_w = _split_device_uid_and_name(probe.device)
+        payload_w = capture_windows_tap(
+            mode=w_mode,
+            duration_s=duration_s,
+            output_wav=tmp_wav_w,
+            pid=probe.process_pid,
+            device_uid=dev_uid_w,
+            device_name=dev_name_w,
+        )
+        wav_path_w = Path(payload_w["output_wav"])
+        try:
+            data_w, sr_w = sf.read(str(wav_path_w), dtype="float64", always_2d=True)
+        finally:
+            if tmp_wav_w is not None and wav_path_w.exists():
+                wav_path_w.unlink(missing_ok=True)
+        return ensure_2d(data_w), int(sr_w), "pcm", {"windows_target": payload_w.get("target_description")}
+
     if st == "dsp_tap_pipe":
         arr, sr, enc = _capture_from_dsp_pipe(probe, duration_s=duration_s)
         return arr, sr, enc, {}
@@ -1109,7 +1291,7 @@ def capture_single_probe_with_meta(
     if st == "sdm_ctl_remote":
         return _capture_from_sdm_ctl_remote(probe, duration_s=duration_s)
 
-    raise ValueError(f"Unsupported probe source_type: {st}")
+    raise ValueError(f"Unsupported probe source_type: {orig_st}")
 
 
 def capture_single_probe(
@@ -1141,11 +1323,12 @@ class _SingleProbeBackgroundRunner:
         self._sd_stream: Any = None
         self._sd_chunks: list[np.ndarray] = []
         self._sd_lock = threading.Lock()
-        self._tap_recorder: CoreAudioTapRecorder | None = None
+        self._tap_recorder: CoreAudioTapRecorder | LinuxTapRecorder | WindowsTapRecorder | None = None
         self._stream_audio: np.ndarray | None = None
 
     def start(self) -> None:
-        st = self.probe.source_type
+        orig_st = self.probe.source_type
+        st = resolve_effective_source_type(orig_st)
         self.out_wav.parent.mkdir(parents=True, exist_ok=True)
 
         if st in ("coreaudio_input", "e1da_adc"):
@@ -1195,6 +1378,45 @@ class _SingleProbeBackgroundRunner:
             self._tap_recorder.start()
             return
 
+        if st in LINUX_TAP_TYPES:
+            b_hint = (
+                "auto"
+                if orig_st in GENERIC_TAP_TYPES
+                else ("pipewire" if st == "pipewire_tap" else ("pulseaudio" if st == "pulseaudio_tap" else "alsa"))
+            )
+            l_mode = (
+                "process"
+                if (orig_st == "process_tap" or self.probe.process_pid is not None or self.probe.bundle_id)
+                else ("device" if (orig_st == "device_tap" or self.probe.device is not None) else "global")
+            )
+            self._tap_recorder = LinuxTapRecorder(
+                mode=l_mode,
+                output_wav=self.out_wav,
+                sample_rate=self.sample_rate,
+                channels=int(self.probe.channels),
+                pid=self.probe.process_pid,
+                bundle_id=self.probe.bundle_id,
+                device=str(self.probe.device) if self.probe.device is not None else None,
+                backend=b_hint,
+                max_duration_s=self.max_duration_s,
+            )
+            self._tap_recorder.start()
+            return
+
+        if st in WINDOWS_TAP_TYPES:
+            w_mode = "process" if st == "wasapi_process_tap" else ("device" if self.probe.device is not None else "global")
+            dev_uid_w, dev_name_w = _split_device_uid_and_name(self.probe.device)
+            self._tap_recorder = WindowsTapRecorder(
+                mode=w_mode,
+                output_wav=self.out_wav,
+                pid=self.probe.process_pid,
+                device_uid=dev_uid_w,
+                device_name=dev_name_w,
+                max_duration_s=self.max_duration_s,
+            )
+            self._tap_recorder.start()
+            return
+
         if st in ("dsp_tap_pipe", "dsp_tap_shm"):
             def _run_stream() -> None:
                 try:
@@ -1229,7 +1451,7 @@ class _SingleProbeBackgroundRunner:
         raise ValueError(f"Unsupported source_type for session: {st}")
 
     def stop(self) -> tuple[np.ndarray, int, str | None]:
-        st = self.probe.source_type
+        st = resolve_effective_source_type(self.probe.source_type)
         if st in ("coreaudio_input", "e1da_adc"):
             if self._sd_stream is not None:
                 try:
@@ -1248,7 +1470,7 @@ class _SingleProbeBackgroundRunner:
                 return arr, self.sample_rate, str(self.out_wav)
             return arr, self.sample_rate, None
 
-        if st in COREAUDIO_TAP_TYPES:
+        if st in COREAUDIO_TAP_TYPES or st in LINUX_TAP_TYPES or st in WINDOWS_TAP_TYPES:
             if self._tap_recorder is None:
                 return np.zeros((0, self.probe.channels), dtype=np.float64), self.sample_rate, None
             payload = self._tap_recorder.stop()
@@ -1443,8 +1665,8 @@ class ProbeRegistry:
         if not targets:
             raise ValueError("No enabled probes attached. Use attach_probe first.")
 
-        ca_taps = [p for p in targets if p.source_type in COREAUDIO_TAP_TYPES]
-        other_probes = [p for p in targets if p.source_type not in COREAUDIO_TAP_TYPES]
+        ca_taps = [p for p in targets if resolve_effective_source_type(p.source_type) in COREAUDIO_TAP_TYPES]
+        other_probes = [p for p in targets if resolve_effective_source_type(p.source_type) not in COREAUDIO_TAP_TYPES]
         use_multi_tap = len(ca_taps) >= 2
         individual_probes = other_probes if use_multi_tap else targets
 
@@ -1508,7 +1730,7 @@ class ProbeRegistry:
                 spec_items.append(
                     {
                         "probe_id": p.probe_id,
-                        "mode": mode_map[p.source_type],
+                        "mode": mode_map[resolve_effective_source_type(p.source_type)],
                         "pid": p.process_pid,
                         "bundle_id": p.bundle_id,
                         "device_uid": dev_uid,

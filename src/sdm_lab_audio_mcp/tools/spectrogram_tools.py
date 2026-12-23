@@ -9,7 +9,12 @@ from typing import Any
 import numpy as np
 
 from sdm_lab_audio_mcp.audio.capture import LabState, load_audio_file, save_artifacts
-from sdm_lab_audio_mcp.audio.probes import capture_single_probe
+from sdm_lab_audio_mcp.audio.probes import (
+    LINUX_TAP_TYPES,
+    WINDOWS_TAP_TYPES,
+    capture_single_probe,
+    resolve_effective_source_type,
+)
 from sdm_lab_audio_mcp.dsp.glitches import detect_glitches as _detect_glitches
 from sdm_lab_audio_mcp.dsp.plots import (
     render_3d_spectrogram_png,
@@ -67,15 +72,21 @@ def _resolve_single_source(
         probe = state.probes.get(probe_id)
         cal_offset = probe.calibration_offset_db
         label = f"{probe.probe_id} ({probe.stage})"
-        backend_label = (
-            "e1da"
-            if probe.source_type == "e1da_adc"
-            else (
-                "coreaudio_tap"
-                if probe.source_type.startswith("coreaudio_") and probe.source_type != "coreaudio_input"
-                else ("dsp_tap" if probe.source_type.startswith("dsp_tap_") else "loopback")
-            )
-        )
+        eff_st = resolve_effective_source_type(probe.source_type)
+        if eff_st == "e1da_adc":
+            backend_label = "e1da"
+        elif eff_st.startswith("coreaudio_") and eff_st != "coreaudio_input":
+            backend_label = "coreaudio_tap"
+        elif eff_st in LINUX_TAP_TYPES:
+            backend_label = "linux_tap"
+        elif eff_st in WINDOWS_TAP_TYPES:
+            backend_label = "windows_tap"
+        elif eff_st.startswith("dsp_tap_"):
+            backend_label = "dsp_tap"
+        elif eff_st in ("http_stream", "sdm_ctl_remote"):
+            backend_label = "network_probe"
+        else:
+            backend_label = "loopback"
         last_entry = state.probes.last_captures.get(probe_id)
         if not capture_fresh and last_entry and last_entry.get("wav_path"):
             source_wav = str(last_entry["wav_path"])

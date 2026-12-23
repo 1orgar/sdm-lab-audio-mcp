@@ -2,11 +2,22 @@
 
 [![Website](https://img.shields.io/badge/website-sdm--lab.org-0b7285)](https://sdm-lab.org)
 [![CI](https://github.com/1orgar/sdm-lab-audio-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/1orgar/sdm-lab-audio-mcp/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.4.0-2f9e44)](https://github.com/1orgar/sdm-lab-audio-mcp/releases/tag/v0.4.0)
+[![Release](https://img.shields.io/badge/release-v0.5.0-2f9e44)](https://github.com/1orgar/sdm-lab-audio-mcp/releases/tag/v0.5.0)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Intel%20x86__64%20%7C%20Linux%20%7C%20Windows-1971c2)](./INSTALL.md)
 
-Part of **[SDM Lab](https://sdm-lab.org)** — a universal **Model Context Protocol (MCP)** server for automated audio & DSP verification, multi-point signal-chain probing, DSD bitstream auditing, and high-dynamic-range visualization on macOS.
+Part of **[SDM Lab](https://sdm-lab.org)** — a universal cross-platform **Model Context Protocol (MCP)** server for automated audio & DSP verification, multi-point signal-chain probing, DSD bitstream auditing, and high-dynamic-range visualization on **macOS (Apple Silicon `arm64` & Intel `x86_64`)**, **Linux (PipeWire / PulseAudio / headless ALSA)**, and **Windows 10/11 (WASAPI / ASIO)**.
 
-Built for software-in-the-loop (SiL), hardware-in-the-loop (HiL), networked streamer diagnostics (`sdm-ctl` / UPnP HTTP), and live playback testing across arbitrary pipelines (`44.1 kHz .. 768 kHz`, `DoP 0x05/0xFA`, `DSD64..DSD512`, `Exclusive Hog Mode`, `BlackHole`, and `E1DA Cosmos ADC`).
+Built for software-in-the-loop (SiL), hardware-in-the-loop (HiL), networked streamer diagnostics (`sdm-ctl` / UPnP HTTP), and live playback testing across arbitrary pipelines (`44.1 kHz .. 768 kHz`, `DoP 0x05/0xFA`, `DSD64..DSD512`, `Exclusive Hog Mode`, `BlackHole` / `VB-Cable` / `PipeWire`, and `E1DA Cosmos ADC`).
+
+---
+
+## Cross-Platform Support Matrix (`v0.5.0`)
+
+| Platform | Native System/Process Tap | Hardware ADC & Loopback | Real-Time DSP IPC | Media Watcher |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS Apple Silicon (`arm64`) & Intel (`x86_64`)** | Universal2 Swift CoreAudio HAL/Tap (`macos_coreaudio_tap`, macOS 13.0+ HAL / 14.2+ lock-free SPSC taps) | Core Audio (`BlackHole`, `E1DA Cosmos ADC`, exclusive Hog detection) | POSIX SHM (`SDMP v1`), FIFO, `unix://`, `tcp://`, `udp://` | `Music.app` + CoreAudio SR watcher |
+| **Linux (`x86_64` / `aarch64`, Desktop & RPi)** | PipeWire (`pw-dump` / `pw-record`), PulseAudio (`pactl` / `parec`), local `/proc/asound` + `arecord` | `JACK > PipeWire > ALSA > Pulse` priority (`E1DA Cosmos ADC`, `snd-aloop`) | POSIX SHM (`SDMP v1`), FIFO, `unix://`, `tcp://`, `udp://` | MPRIS2 (`playerctl`) |
+| **Windows 10 (2004+) / 11 (`x64`)** | Native C++17 WASAPI Device & Per-Process Loopback (`windows_wasapi_tap.exe`) | `ASIO > WASAPI > WDM-KS > DirectSound > MME` (`VB-Cable`, `E1DA Cosmos ADC`) | Win32 SHM (`CreateFileMappingA` `SDMP v1`), `tcp://`, `udp://` | WinRT SMTC (PowerShell) |
 
 ---
 
@@ -30,13 +41,14 @@ Attach named probes (`attach_probe` or atomic batch `configure_probe_chain`) at 
 
 | `source_type` | Tap Point | Transport / Mechanism |
 | :--- | :--- | :--- |
-| `coreaudio_process_tap` | Specific macOS application CoreAudio output (`bundle_id` / `pid`) | Native macOS 14.2+/15+ `CATapDescription` (optional device stream + clock anchor) |
-| `coreaudio_device_tap` | Output stream of any mixable CoreAudio output device (`UID` or name) | Native `CATapDescription` with pre-flight `Exclusive Hog` / `Non-Mixable` detection |
-| `coreaudio_global_tap` | Global macOS CoreAudio system output mix | Native global tap |
-| `coreaudio_input` | Any CoreAudio input or virtual loopback (`BlackHole 2ch`, audio interfaces) | PortAudio (`sounddevice`) |
+| `process_tap` / `device_tap` / `global_tap` / `audio_input` | **Platform-neutral aliases** (auto-dispatch on macOS, Linux, Windows) | Resolves automatically to CoreAudio Tap (macOS), PipeWire/PulseAudio (Linux), WASAPI Loopback (Windows), or PortAudio input |
+| `coreaudio_process_tap` / `coreaudio_device_tap` / `coreaudio_global_tap` | macOS application, output device, or global mix (`arm64` & Intel `x86_64`) | Universal2 Swift `CATapDescription` (macOS 14.2+, pre-flight `Exclusive Hog` / `Non-Mixable` detection) |
+| `pipewire_tap` / `pulseaudio_tap` / `alsa_capture` | Linux desktop app/sink or headless ALSA `hw:X,Y` capture | `pw-record` / `parec` / `arecord` + zero-dependency `/proc/asound` `hw_params` reader |
+| `wasapi_loopback` / `wasapi_process_tap` | Windows 10/11 output endpoint or per-process audio loopback | Native C++17 `windows_wasapi_tap.exe` (`AUDCLNT_STREAMFLAGS_LOOPBACK` & `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) |
+| `coreaudio_input` | Any OS audio input or virtual loopback (`BlackHole`, `VB-Cable`, `PipeWire`, interfaces) | PortAudio (`sounddevice`) with OS Host API priority (`ASIO > WASAPI`, `JACK > PipeWire > ALSA`) |
 | `e1da_adc` | Hardware-in-the-Loop analog ADC (`E1DA Cosmos ADC` / `ADCiso` / `ADC DM`) | PortAudio (`sounddevice`) with Vrms & gain calibration |
-| `dsp_tap_shm` | Internal DSP chain stage in real time with zero syscalls in RT audio threads | Lock-free POSIX Shared Memory Ring (`shm:///sdm_probe_<name>`, 64-byte `SDMP v1` header; export C/Swift/Rust templates via `export_sdmp_header_template`) |
-| `dsp_tap_pipe` | Internal DSP stage live stream | Named FIFO, `unix://` socket, or `udp://host:port` (raw PCM / `DoP` / `DSD_U32`) |
+| `dsp_tap_shm` | Internal DSP chain stage in real time with zero syscalls in RT audio threads | Lock-free Shared Memory Ring (`shm:///sdm_probe_<name>`, 64-byte `SDMP v1` header; POSIX `shm_open` + Win32 `CreateFileMappingA` C/Swift/Rust templates via `export_sdmp_header_template`) |
+| `dsp_tap_pipe` | Internal DSP stage live stream | Cross-platform `tcp://host:port`, `udp://host:port`, plus POSIX Named FIFO & `unix://` socket (raw PCM / `DoP` / `DSD_U32`) |
 | `dsp_tap_file` | DSP stage dump file | `.wav`/`.flac` (auto-unpacks `DoP 0x05/0xFA`), `.dsf`, `.dff`, `.npy`, raw `.f32`/`.f64`/`.s32`/`.s16` |
 | `http_stream` | Networked HTTP / UPnP audio stream | `http://<host>:<port>/stream.wav\|.flac\|.dsf\|.dff` or raw PCM/DoP stream |
 | `sdm_ctl_remote` | Remote Linux ALSA USB DAC renderer (`sdm-ctl`) | Queries `GET /api/v1/status` (`ALSA hw_params`: `rate`, `format`, `access`, `xruns`, `dop_active`) + optional ring capture stream with automatic rate-mismatch detection |
@@ -72,7 +84,7 @@ All generated PNG charts include an automatic footer signature (`sdm-lab-audio-m
 
 ## Quick Start
 
-See [INSTALL.md](./INSTALL.md) for the complete macOS installation, permissions, hardware routing, and POSIX SHM / network probe setup guide.
+See [INSTALL.md](./INSTALL.md) for the complete macOS (`arm64` & Intel `x86_64`), Linux (PipeWire/PulseAudio/ALSA), and Windows 10/11 (WASAPI/ASIO) installation, permissions, hardware routing, and SHM / network probe setup guide.
 
 ```bash
 git clone git@github.com:1orgar/sdm-lab-audio-mcp.git
@@ -110,13 +122,13 @@ uv run sdm-lab-audio-mcp
 ## MCP Tool Catalog (37 Tools)
 
 ### Multi-Probe, Network & SHM Tools
-- `discover_probe_targets` — Enumerate CoreAudio input/output devices (UIDs, `hog_pid`, `is_non_mixable`, `tap_capable`, `stream_format_summary`), active audio processes, attached probes, and all 10 source types.
-- `attach_probe` / `detach_probe` / `list_probes` — Manage individual named probes (`coreaudio_*`, `e1da_adc`, `dsp_tap_*`, `http_stream`, `sdm_ctl_remote`).
+- `discover_probe_targets` — Cross-platform audio target discovery (`platform`, `arch`, `native_tap_backend`): CoreAudio HAL (`hog_pid`, `is_non_mixable`, `tap_capable`) on macOS `arm64`/`x86_64`, PipeWire/PulseAudio/local `/proc/asound` `hw_params` on Linux, WASAPI endpoints & active session PIDs on Windows, plus all 19 supported source types.
+- `attach_probe` / `detach_probe` / `list_probes` — Manage individual named probes (`audio_input`, `process_tap`, `device_tap`, `global_tap`, `coreaudio_*`, `pipewire_tap`, `pulseaudio_tap`, `alsa_capture`, `wasapi_*`, `e1da_adc`, `dsp_tap_*`, `http_stream`, `sdm_ctl_remote`).
 - `configure_probe_chain` — Atomically replace or update an entire multi-probe topology in one call.
 - `capture_probes` — Concurrent capture across attached probes (with `mHostTime` alignment & remote ALSA `hw_params` audit) + individual & stacked chain spectrograms.
-- `start_probe_session` / `stop_probe_session` — Multi-probe continuous background recording + `CoreAudioWatcher` event log + track analysis & spectrograms.
+- `start_probe_session` / `stop_probe_session` — Multi-probe continuous background recording + `CoreAudioWatcher` / Linux MPRIS2 / Windows SMTC event log + track analysis & spectrograms.
 - `compare_probes` — Sub-sample auto-alignment, `20 Hz – 20 kHz` Null-Test (`audible_null_depth_db`), SR-scaled Welch FR delta, full-Nyquist OOB breakdown, polarity check, and aligned difference spectrogram.
-- `export_sdmp_header_template` — Export compile-ready 64-byte `SDMP v1` lock-free POSIX SHM ring writer templates in C, Swift, or Rust.
+- `export_sdmp_header_template` — Export compile-ready 64-byte `SDMP v1` lock-free Shared Memory ring writer templates in C/C++ (POSIX + Win32), Swift, or Rust.
 
 ### Spectrogram, Time-Frequency Matrix & Visualization Tools
 - `query_time_frequency_matrix` — Compact `T × B` JSON time-band grid (`integrated_dbfs` / `psd_dbfs_per_rt_hz`), fine-STFT transient burst detector (`temporal_anomalies`), and `local_sinad_db` / `local_thd_db` ridge tracker.

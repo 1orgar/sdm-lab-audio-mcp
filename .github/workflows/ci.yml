@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   macos:
-    name: macOS 15 (Swift Tap + DSP + MCP)
+    name: macOS Universal2 (arm64 + Intel x86_64, Swift Tap + DSP + MCP)
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -29,12 +29,23 @@ jobs:
       - name: Lint with Ruff
         run: uv run ruff check src tests examples
 
-      - name: Build & smoke-test native Swift CoreAudio tap helper
+      - name: Build Universal2 Swift CoreAudio tap helper (arm64 + x86_64, macOS 13.0+)
         run: |
           mkdir -p native/.build
-          swiftc -O native/macos_coreaudio_tap.swift \
+          swiftc -O -target arm64-apple-macosx13.0 native/macos_coreaudio_tap.swift \
             -framework CoreAudio -framework AudioToolbox -framework Foundation \
-            -o native/.build/macos_coreaudio_tap
+            -o native/.build/macos_coreaudio_tap_arm64
+          swiftc -O -target x86_64-apple-macosx13.0 native/macos_coreaudio_tap.swift \
+            -framework CoreAudio -framework AudioToolbox -framework Foundation \
+            -o native/.build/macos_coreaudio_tap_x86_64
+          lipo -create \
+            native/.build/macos_coreaudio_tap_arm64 \
+            native/.build/macos_coreaudio_tap_x86_64 \
+            -output native/.build/macos_coreaudio_tap
+          INFO="$(lipo -info native/.build/macos_coreaudio_tap)"
+          echo "$INFO"
+          echo "$INFO" | grep -q "arm64"
+          echo "$INFO" | grep -q "x86_64"
           ./native/.build/macos_coreaudio_tap list
 
       - name: Run pytest suite
@@ -57,13 +68,13 @@ jobs:
           p.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})+'\n')
           p.stdin.flush()
           tools = [t['name'] for t in json.loads(p.stdout.readline())['result']['tools']]
-          print(f'Verified {len(tools)} MCP tools')
+          print(f'Verified {len(tools)} MCP tools on macOS')
           assert len(tools) == 37
           p.terminate(); p.wait(timeout=5)
           "
 
-  linux-build:
-    name: Linux (DSP Core + Package Build)
+  linux:
+    name: Linux (DSP Core + PipeWire/ALSA Bridge + Package Build)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -83,6 +94,28 @@ jobs:
       - name: Run pytest suite
         run: uv run pytest -v
 
+      - name: Run offline DSP verification examples
+        run: |
+          uv run python examples/03_dsp_verification_suite.py
+          uv run python examples/04_roadmap_v2_showcase.py
+
+      - name: Verify MCP stdio handshake (37 tools)
+        run: |
+          .venv/bin/python -c "
+          import json, subprocess
+          p = subprocess.Popen(['.venv/bin/sdm-lab-audio-mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+          p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'ci','version':'1'}}})+'\n')
+          p.stdin.flush()
+          assert 'result' in json.loads(p.stdout.readline())
+          p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n')
+          p.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})+'\n')
+          p.stdin.flush()
+          tools = [t['name'] for t in json.loads(p.stdout.readline())['result']['tools']]
+          print(f'Verified {len(tools)} MCP tools on Linux')
+          assert len(tools) == 37
+          p.terminate(); p.wait(timeout=5)
+          "
+
       - name: Build Python wheel & sdist
         run: uv build
 
@@ -92,3 +125,52 @@ jobs:
           name: python-dist
           path: dist/*
           retention-days: 14
+
+  windows:
+    name: Windows x64 (MSVC WASAPI Tap + DSP + MCP)
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Build & smoke-test native Windows WASAPI tap helper
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force native\.build | Out-Null
+          cl /nologo /std:c++17 /O2 /EHsc /DUNICODE /D_UNICODE native\windows_wasapi_tap.cpp /Fe:native\.build\windows_wasapi_tap.exe /link ole32.lib mmdevapi.lib uuid.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = & .\native\.build\windows_wasapi_tap.exe list
+          Write-Output $out
+          $json = $out | ConvertFrom-Json
+          if ($json.status -ne "ok") { throw "windows_wasapi_tap list failed" }
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --python 3.12 --extra dev
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests examples
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+      - name: Run offline DSP verification examples
+        run: |
+          uv run python examples/03_dsp_verification_suite.py
+          uv run python examples/04_roadmap_v2_showcase.py
+
+      - name: Verify MCP stdio handshake (37 tools)
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe -c "import json, subprocess; p = subprocess.Popen(['.venv/Scripts/sdm-lab-audio-mcp.exe'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'ci','version':'1'}}})+'\n'); p.stdin.flush(); assert 'result' in json.loads(p.stdout.readline()); p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n'); p.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})+'\n'); p.stdin.flush(); tools = [t['name'] for t in json.loads(p.stdout.readline())['result']['tools']]; print(f'Verified {len(tools)} MCP tools on Windows'); assert len(tools) == 37; p.terminate(); p.wait(timeout=5)"

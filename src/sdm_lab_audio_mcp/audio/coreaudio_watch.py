@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import shutil
 import subprocess
 import threading
 import time
@@ -38,10 +39,99 @@ def _safe_float(val: str) -> float | None:
         return None
 
 
+def _poll_linux_mpris_state(timeout_s: float = 1.0) -> MusicAppState:
+    """Query active Linux MPRIS2 player via `playerctl` (MPD, Tidal, Spotify, Strawberry, etc.)."""
+    if not shutil.which("playerctl"):
+        return MusicAppState(available=False, running=False, error="playerctl (MPRIS2) not installed")
+    try:
+        proc = subprocess.run(
+            [
+                "playerctl",
+                "metadata",
+                "--format",
+                "{{status}}|{{title}}|{{artist}}|{{album}}|{{position}}|{{mpris:length}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except Exception as exc:
+        return MusicAppState(available=False, running=False, error=str(exc))
+
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return MusicAppState(available=True, running=False, player_state="stopped")
+
+    parts = proc.stdout.strip().splitlines()[0].split("|")
+    raw_st = (parts[0] if len(parts) > 0 else "stopped").strip().lower()
+    pos_us = _safe_float(parts[4]) if len(parts) > 4 and parts[4] else None
+    dur_us = _safe_float(parts[5]) if len(parts) > 5 and parts[5] else None
+    return MusicAppState(
+        available=True,
+        running=True,
+        player_state=raw_st or "stopped",
+        track_name=parts[1] if len(parts) > 1 and parts[1] else None,
+        artist=parts[2] if len(parts) > 2 and parts[2] else None,
+        album=parts[3] if len(parts) > 3 and parts[3] else None,
+        position_s=(pos_us / 1_000_000.0) if pos_us is not None else None,
+        duration_s=(dur_us / 1_000_000.0) if dur_us is not None else None,
+    )
+
+
+def _poll_windows_smtc_state(timeout_s: float = 1.5) -> MusicAppState:
+    """Best-effort Windows SMTC (GlobalSystemMediaTransportControls) media state poller."""
+    ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps_bin:
+        return MusicAppState(available=False, running=False, error="PowerShell not found for Windows SMTC")
+    script = (
+        "try { "
+        "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null; "
+        "$mgr = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync().GetAwaiter().GetResult(); "
+        "$s = $mgr.GetCurrentSession(); "
+        "if (-not $s) { Write-Output 'NONE'; exit 0 }; "
+        "$pb = $s.GetPlaybackInfo().PlaybackStatus.ToString(); "
+        "$mp = $s.TryGetMediaPropertiesAsync().GetAwaiter().GetResult(); "
+        "Write-Output (\"OK|$pb|$($mp.Title)|$($mp.Artist)|$($mp.AlbumTitle)\"); "
+        "} catch { Write-Output 'UNAVAILABLE' }"
+    )
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except Exception as exc:
+        return MusicAppState(available=False, running=False, error=str(exc))
+
+    line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    if not line or line == "UNAVAILABLE":
+        return MusicAppState(available=False, running=False, error="Windows SMTC unavailable")
+    if line == "NONE":
+        return MusicAppState(available=True, running=False, player_state="stopped")
+    parts = line.split("|")
+    if len(parts) >= 2 and parts[0] == "OK":
+        return MusicAppState(
+            available=True,
+            running=True,
+            player_state=parts[1].strip().lower(),
+            track_name=parts[2] if len(parts) > 2 and parts[2] else None,
+            artist=parts[3] if len(parts) > 3 and parts[3] else None,
+            album=parts[4] if len(parts) > 4 and parts[4] else None,
+        )
+    return MusicAppState(available=False, running=False, error=f"Unexpected SMTC output: {line}")
+
+
 def poll_music_app_state(timeout_s: float = 1.0) -> MusicAppState:
-    """Query macOS Music.app without launching it. Gracefully degrades if unavailable."""
-    if platform.system() != "Darwin":
-        return MusicAppState(available=False, running=False, error="Non-macOS host")
+    """Query active media player across macOS (Music.app), Linux (MPRIS2/playerctl), & Windows (SMTC)."""
+    sys_name = platform.system()
+    if sys_name == "Linux":
+        return _poll_linux_mpris_state(timeout_s=timeout_s)
+    if sys_name == "Windows":
+        return _poll_windows_smtc_state(timeout_s=max(timeout_s, 1.5))
+    if sys_name != "Darwin":
+        return MusicAppState(available=False, running=False, error=f"Unsupported host OS: {sys_name}")
 
     try:
         proc = subprocess.run(
