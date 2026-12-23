@@ -777,6 +777,7 @@ def render_freq_response_plot_png(
     """Render Bode magnitude response (with checkpoint labels + passband zoom inset) & Farina IR."""
     freqs: np.ndarray = plot_data["freqs"]
     rel_db: np.ndarray = plot_data["rel_db"]
+    target_db: np.ndarray | None = plot_data.get("target_db")
     ir: np.ndarray = plot_data["ir"]
     sr = int(plot_data["sample_rate"])
     f_start = float(plot_data["f_start_hz"])
@@ -789,7 +790,9 @@ def render_freq_response_plot_png(
     ax_ir = fig.add_subplot(gs[1])
 
     mask = (freqs >= max(f_start, 10.0)) & (freqs <= f_end)
-    ax_fr.plot(freqs[mask], rel_db[mask], color="#1f77b4", linewidth=1.5, label="Magnitude Response |H(f)|")
+    ax_fr.plot(freqs[mask], rel_db[mask], color="#1f77b4", linewidth=1.5, label="Measured |H(f)|")
+    if target_db is not None:
+        ax_fr.plot(freqs[mask], target_db[mask], color="#d62728", linestyle="--", linewidth=1.2, label="Analytical Target")
     ax_fr.axhline(0.0, color="#666666", linestyle="--", linewidth=0.8)
     ax_fr.axhline(-3.0, color="#ff7f0e", linestyle=":", linewidth=0.9, label="-3 dB reference")
     if f_end > 22000.0:
@@ -797,7 +800,7 @@ def render_freq_response_plot_png(
 
     if checkpoints:
         cp_f = [c["freq_hz"] for c in checkpoints]
-        cp_d = [c["deviation_db"] for c in checkpoints]
+        cp_d = [c.get("measured_db", c["deviation_db"]) if target_db is not None else c["deviation_db"] for c in checkpoints]
         ax_fr.scatter(cp_f, cp_d, color="#d62728", s=34, zorder=5, label="Checkpoints")
         # Annotate key checkpoints (20 Hz, 1 kHz, 20 kHz, 40 kHz, 80 kHz, 160 kHz or up to 8 evenly spaced)
         key_set = {20.0, 1000.0, 10000.0, 20000.0, 24000.0, 40000.0, 80000.0, 160000.0}

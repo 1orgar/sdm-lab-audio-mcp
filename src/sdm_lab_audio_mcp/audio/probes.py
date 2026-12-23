@@ -11,12 +11,18 @@ Supports attaching named probes at any stage of an audio pipeline:
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import select
 import socket
 import struct
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from multiprocessing import shared_memory
@@ -497,6 +503,525 @@ def _capture_from_dsp_pipe(
     return _decode_raw_stream(buf, channels=ch, dtype_name=probe.dtype, sample_rate=sr)
 
 
+def _parse_streaming_wav_fallback(raw: bytes) -> tuple[np.ndarray, int, str] | None:
+    """Decode an unbounded/live HTTP RIFF/WAV stream when libsndfile rejects 0xFFFFFFFF sizes."""
+    if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return None
+    pos = 12
+    audio_fmt = 1
+    channels = 2
+    sample_rate = 48000
+    bits_per_sample = 16
+    data_payload: bytes | None = None
+
+    while pos + 8 <= len(raw):
+        cid = raw[pos : pos + 4]
+        csize = int(struct.unpack_from("<I", raw, pos + 4)[0])
+        cstart = pos + 8
+        if cid == b"fmt " and cstart + 16 <= len(raw):
+            audio_fmt, channels, sample_rate, _, _, bits_per_sample = struct.unpack_from("<HHIIHH", raw, cstart)
+            pos = cstart + csize + (csize & 1)
+        elif cid == b"data":
+            data_payload = raw[cstart : (cstart + csize if csize not in (0, 0xFFFFFFFF, 0x7FFFFFFF) else len(raw))]
+            break
+        else:
+            if csize in (0xFFFFFFFF, 0x7FFFFFFF) or cstart + csize > len(raw):
+                break
+            pos = cstart + csize + (csize & 1)
+
+    if not data_payload:
+        return None
+
+    if audio_fmt == 3 and bits_per_sample == 32:
+        return _decode_raw_stream(data_payload, channels=channels, dtype_name="float32", sample_rate=sample_rate)
+    if audio_fmt == 3 and bits_per_sample == 64:
+        return _decode_raw_stream(data_payload, channels=channels, dtype_name="float64", sample_rate=sample_rate)
+    if audio_fmt == 1 and bits_per_sample == 32:
+        return _decode_raw_stream(data_payload, channels=channels, dtype_name="int32", sample_rate=sample_rate)
+    if audio_fmt == 1 and bits_per_sample == 16:
+        return _decode_raw_stream(data_payload, channels=channels, dtype_name="int16", sample_rate=sample_rate)
+    if audio_fmt == 1 and bits_per_sample == 24:
+        # Unpack packed 24-bit little-endian into left-justified int32 (preserving DoP markers in top byte!)
+        frame_bytes = 3 * channels
+        usable = (len(data_payload) // frame_bytes) * frame_bytes
+        if usable == 0:
+            return np.zeros((0, channels), dtype=np.float64), sample_rate, "pcm"
+        b3 = np.frombuffer(data_payload[:usable], dtype=np.uint8).reshape(-1, 3)
+        u32 = (
+            (b3[:, 0].astype(np.uint32) << 8)
+            | (b3[:, 1].astype(np.uint32) << 16)
+            | (b3[:, 2].astype(np.uint32) << 24)
+        )
+        i32 = u32.view(np.int32).reshape(-1, channels)
+        samples, eff_sr, is_dop = detect_and_unpack_dop_int32(i32, sample_rate)
+        return ensure_2d(samples), eff_sr, ("dop" if is_dop else "pcm")
+    return None
+
+
+def _capture_from_http_stream(
+    probe: ProbeConfig,
+    duration_s: float,
+    url_override: str | None = None,
+    timeout_s: float = 8.0,
+) -> tuple[np.ndarray, int, str, dict[str, Any]]:
+    """Capture audio from an HTTP/UPnP audio stream (.wav/.flac/.dsf/.dff or raw PCM/DoP/DSD)."""
+    url = (url_override or probe.endpoint or "").strip()
+    if not url:
+        raise ValueError(f"Probe '{probe.probe_id}' (http_stream) requires an HTTP(S) URL in 'endpoint'.")
+
+    sr_hint = int(probe.sample_rate or 48000)
+    ch_hint = max(1, int(probe.channels))
+    # Cap download bytes generously for live infinite streams (allow up to 64 MB or ~duration_s + header)
+    est_bps = max(4 * ch_hint * sr_hint, 384_000)
+    max_bytes = min(64 * 1024 * 1024, max(256 * 1024, int(est_bps * max(duration_s, 1.0) * 1.5) + 65536))
+
+    req = urllib.request.Request(url, headers={"User-Agent": "sdm-lab-audio-mcp/0.4"})
+    chunks: list[bytes] = []
+    total_read = 0
+    content_type = ""
+    t_deadline = time.monotonic() + max(timeout_s, duration_s + 4.0)
+
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        content_type = str(resp.headers.get("Content-Type", ""))
+        while total_read < max_bytes and time.monotonic() < t_deadline:
+            block = resp.read(min(65536, max_bytes - total_read))
+            if not block:
+                break
+            chunks.append(block)
+            total_read += len(block)
+
+    raw = b"".join(chunks)
+    if not raw:
+        raise RuntimeError(f"HTTP audio stream returned 0 bytes from {url}")
+
+    parsed_path = urllib.parse.urlparse(url).path.lower()
+    ext = Path(parsed_path).suffix.lower()
+
+    if raw[:4] == b"DSD " or ext == ".dsf":
+        with tempfile.NamedTemporaryFile(suffix=".dsf", delete=False) as tf:
+            tf.write(raw)
+            tmp_p = Path(tf.name)
+        try:
+            data, sr_out = read_dsf(tmp_p)
+            enc = "dsf"
+        finally:
+            tmp_p.unlink(missing_ok=True)
+    elif raw[:4] == b"FRM8" or ext == ".dff":
+        with tempfile.NamedTemporaryFile(suffix=".dff", delete=False) as tf:
+            tf.write(raw)
+            tmp_p = Path(tf.name)
+        try:
+            data, sr_out = read_dff(tmp_p)
+            enc = "dff"
+        finally:
+            tmp_p.unlink(missing_ok=True)
+    elif raw[:4] == b"RIFF" or raw[:4] == b"fLaC" or raw[:4] == b"FORM" or ext in (".wav", ".flac", ".aiff"):
+        try:
+            bio = io.BytesIO(raw)
+            info = sf.info(bio)
+            bio.seek(0)
+            if info.subtype in ("PCM_24", "PCM_32"):
+                raw_i32, sr_pcm = sf.read(bio, dtype="int32", always_2d=True)
+                data, sr_out, is_dop = detect_and_unpack_dop_int32(raw_i32, int(sr_pcm))
+                enc = "dop" if is_dop else "pcm"
+            else:
+                data, sr_r = sf.read(bio, dtype="float64", always_2d=True)
+                sr_out = int(sr_r)
+                enc = "pcm"
+        except Exception:
+            fb = _parse_streaming_wav_fallback(raw)
+            if fb is None:
+                raise
+            data, sr_out, enc = fb
+    else:
+        data, sr_out, enc = _decode_raw_stream(
+            raw,
+            channels=ch_hint,
+            dtype_name=probe.dtype,
+            sample_rate=sr_hint,
+        )
+
+    data = ensure_2d(data)
+    if duration_s > 0:
+        max_frames = int(round(duration_s * sr_out))
+        if data.shape[0] > max_frames:
+            data = data[:max_frames]
+
+    meta = {
+        "http_url": url,
+        "content_type": content_type,
+        "bytes_read": total_read,
+        "detected_encoding": enc,
+    }
+    return data, int(sr_out), enc, meta
+
+
+def _capture_from_sdm_ctl_remote(
+    probe: ProbeConfig,
+    duration_s: float,
+    timeout_s: float = 6.0,
+) -> tuple[np.ndarray, int, str, dict[str, Any]]:
+    """Query `sdm-ctl` HTTP `/api/v1/status` (ALSA hw_params) and optionally pull live ring-buffer audio."""
+    ep = (probe.endpoint or "").strip()
+    if not ep:
+        raise ValueError(
+            f"Probe '{probe.probe_id}' (sdm_ctl_remote) requires 'endpoint' (e.g. 'http://10.10.30.22' or '.../api/v1/status')."
+        )
+    if not ep.startswith(("http://", "https://")):
+        ep = f"http://{ep}"
+
+    parsed = urllib.parse.urlparse(ep)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    status_url = ep if parsed.path.rstrip("/").endswith("/status") else f"{base_url}/api/v1/status"
+
+    req = urllib.request.Request(status_url, headers={"User-Agent": "sdm-lab-audio-mcp/0.4"})
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        status_payload = json.loads(resp.read().decode("utf-8"))
+
+    # Normalize ALSA hw_params dict from either nested `alsa_hw_params`/`hw_params` or top-level keys
+    hw_params: dict[str, Any] = (
+        status_payload.get("alsa_hw_params")
+        or status_payload.get("hw_params")
+        or status_payload.get("alsa")
+        or status_payload
+    )
+    alsa_rate = hw_params.get("rate") or hw_params.get("sample_rate")
+    alsa_format = hw_params.get("format")
+    alsa_access = hw_params.get("access")
+    alsa_xruns = int(hw_params.get("xruns", status_payload.get("xruns", 0)) or 0)
+    dop_active = bool(hw_params.get("dop_active", status_payload.get("dop_active", False)))
+
+    # Resolve stream/capture URL (from status payload or default `/api/v1/capture?duration_s=...`)
+    stream_url = (
+        status_payload.get("capture_url")
+        or status_payload.get("stream_url")
+        or f"{base_url}/api/v1/capture?duration_s={duration_s:.2f}"
+    )
+    if isinstance(stream_url, str) and stream_url.startswith("/"):
+        stream_url = f"{base_url}{stream_url}"
+
+    stream_error: str | None = None
+    try:
+        audio, sr_stream, enc, http_meta = _capture_from_http_stream(
+            probe,
+            duration_s=duration_s,
+            url_override=str(stream_url),
+            timeout_s=max(timeout_s, duration_s + 4.0),
+        )
+    except Exception as exc:
+        stream_error = str(exc)
+        # Status-only sdm-ctl without capture ring: return concise silent placeholder tagged with status_only=True
+        sr_stream = int(alsa_rate or probe.sample_rate or 48000)
+        n_stub = max(64, int(round(min(duration_s, 0.1) * sr_stream)))
+        audio = np.zeros((n_stub, max(1, probe.channels)), dtype=np.float64)
+        enc = "dop" if dop_active else "pcm"
+        http_meta = {"status_only": True, "capture_stream_error": stream_error}
+
+    rate_mismatch = False
+    if alsa_rate is not None:
+        alsa_r = int(alsa_rate)
+        # Account for DoP 16x unpacking: PCM rate 176400 -> DSD64 2822400
+        expected_match = (sr_stream == alsa_r) or (enc == "dop" and sr_stream == alsa_r * 16)
+        rate_mismatch = not expected_match
+
+    meta: dict[str, Any] = {
+        "status_url": status_url,
+        "stream_url": str(stream_url),
+        "alsa_hw_params": {
+            "rate": int(alsa_rate) if alsa_rate is not None else None,
+            "format": alsa_format,
+            "access": alsa_access,
+            "xruns": alsa_xruns,
+            "dop_active": dop_active,
+            "device": hw_params.get("device"),
+            "state": hw_params.get("state") or status_payload.get("state"),
+        },
+        "alsa_rate_mismatch": rate_mismatch,
+        "http_meta": http_meta,
+    }
+    if stream_error is not None:
+        meta["status_only"] = True
+        meta["capture_stream_error"] = stream_error
+    return audio, int(sr_stream), enc, meta
+
+
+def generate_sdmp_header_template(language: str = "c") -> dict[str, Any]:
+    """Generate a compile-ready 64-byte SDMP v1 lock-free POSIX SHM ring writer template ('c', 'swift', or 'rust')."""
+    lang = language.lower().strip()
+    if lang == "c":
+        filename = "sdm_probe_shm.h"
+        code = """/* sdm_probe_shm.h — SDMP v1 Lock-Free POSIX Shared Memory Probe Ring (64-byte header)
+ * Compatible with sdm-lab-audio-mcp `dsp_tap_shm` (`shm:///sdm_probe_<name>`).
+ * Zero syscalls or allocations in the real-time audio callback!
+ */
+#ifndef SDM_PROBE_SHM_H
+#define SDM_PROBE_SHM_H
+
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define SDMP_MAGIC          0x53444D50u /* 'SDMP' little-endian */
+#define SDMP_VERSION        1u
+
+typedef enum {
+    SDMP_DTYPE_FLOAT32   = 1,
+    SDMP_DTYPE_FLOAT64   = 2,
+    SDMP_DTYPE_INT32     = 3,
+    SDMP_DTYPE_DOP32     = 4,
+    SDMP_DTYPE_DSD_U32   = 5,
+} sdmp_dtype_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t dtype_code;
+    uint64_t capacity_frames;
+    _Atomic uint64_t write_frame_cursor;
+    _Atomic uint64_t stream_generation;
+    uint8_t  reserved[24];
+} sdmp_header_t;
+
+_Static_assert(sizeof(sdmp_header_t) == 64, "SDMP v1 header must be exactly 64 bytes");
+
+typedef struct {
+    int            fd;
+    size_t         mapped_bytes;
+    size_t         frame_bytes;
+    sdmp_header_t *hdr;
+    uint8_t       *ring;
+    char           shm_name[64];
+} sdmp_writer_t;
+
+static inline size_t sdmp_sample_bytes(uint16_t dtype_code) {
+    return (dtype_code == SDMP_DTYPE_FLOAT64) ? 8u : 4u;
+}
+
+static inline int sdmp_writer_open(
+    sdmp_writer_t *w,
+    const char *name,
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t dtype_code,
+    uint64_t capacity_frames
+) {
+    memset(w, 0, sizeof(*w));
+    snprintf(w->shm_name, sizeof(w->shm_name), "/%s", (name[0] == '/') ? name + 1 : name);
+    w->frame_bytes = sdmp_sample_bytes(dtype_code) * (size_t)channels;
+    w->mapped_bytes = sizeof(sdmp_header_t) + (size_t)capacity_frames * w->frame_bytes;
+
+    shm_unlink(w->shm_name);
+    w->fd = shm_open(w->shm_name, O_CREAT | O_RDWR, 0666);
+    if (w->fd < 0) return -1;
+    if (ftruncate(w->fd, (off_t)w->mapped_bytes) != 0) { close(w->fd); return -2; }
+
+    void *ptr = mmap(NULL, w->mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, w->fd, 0);
+    if (ptr == MAP_FAILED) { close(w->fd); return -3; }
+
+    w->hdr  = (sdmp_header_t *)ptr;
+    w->ring = (uint8_t *)ptr + sizeof(sdmp_header_t);
+    memset(w->hdr, 0, sizeof(sdmp_header_t));
+    w->hdr->magic = SDMP_MAGIC;
+    w->hdr->version = SDMP_VERSION;
+    w->hdr->sample_rate = sample_rate;
+    w->hdr->channels = channels;
+    w->hdr->dtype_code = dtype_code;
+    w->hdr->capacity_frames = capacity_frames;
+    atomic_store_explicit(&w->hdr->write_frame_cursor, 0u, memory_order_relaxed);
+    atomic_store_explicit(&w->hdr->stream_generation, 1u, memory_order_release);
+    return 0;
+}
+
+/* Real-time safe lock-free ring write (interleaved frames) */
+static inline void sdmp_writer_push_rt(sdmp_writer_t *w, const void *frames, uint64_t n_frames) {
+    if (!w->hdr || n_frames == 0) return;
+    uint64_t cap = w->hdr->capacity_frames;
+    uint64_t cur = atomic_load_explicit(&w->hdr->write_frame_cursor, memory_order_relaxed);
+    uint64_t idx = cur % cap;
+    uint64_t first = (n_frames < (cap - idx)) ? n_frames : (cap - idx);
+    const uint8_t *src = (const uint8_t *)frames;
+
+    memcpy(w->ring + idx * w->frame_bytes, src, (size_t)(first * w->frame_bytes));
+    uint64_t rem = n_frames - first;
+    if (rem > 0) {
+        memcpy(w->ring, src + first * w->frame_bytes, (size_t)(rem * w->frame_bytes));
+    }
+    atomic_store_explicit(&w->hdr->write_frame_cursor, cur + n_frames, memory_order_release);
+}
+
+static inline void sdmp_writer_bump_generation(sdmp_writer_t *w, uint32_t new_sample_rate) {
+    if (!w->hdr) return;
+    if (new_sample_rate > 0) w->hdr->sample_rate = new_sample_rate;
+    atomic_fetch_add_explicit(&w->hdr->stream_generation, 1u, memory_order_release);
+}
+
+static inline void sdmp_writer_close(sdmp_writer_t *w, int unlink_shm) {
+    if (w->hdr) munmap(w->hdr, w->mapped_bytes);
+    if (w->fd >= 0) close(w->fd);
+    if (unlink_shm && w->shm_name[0]) shm_unlink(w->shm_name);
+    memset(w, 0, sizeof(*w));
+    w->fd = -1;
+}
+
+#endif /* SDM_PROBE_SHM_H */
+"""
+    elif lang == "swift":
+        filename = "SDMProbeShmWriter.swift"
+        code = """// SDMProbeShmWriter.swift — SDMP v1 Lock-Free POSIX Shared Memory Probe Writer (64-byte header)
+// Compatible with sdm-lab-audio-mcp `dsp_tap_shm` (`shm:///sdm_probe_<name>`).
+//
+// Note for Apple Silicon (arm64): macOS marks C variadic `shm_open(const char*, int, ...)`
+// unavailable in Swift. Expose a 1-line C helper in your bridging header:
+//     static inline int sdmp_shm_open(const char *n, int f, mode_t m) { return shm_open(n, f, m); }
+// and pass the returned file descriptor to `SDMProbeShmWriter(shmFD:...)`.
+import Darwin
+import Foundation
+
+public enum SDMPDType: UInt16 {
+    case float32 = 1
+    case float64 = 2
+    case int32 = 3
+    case dop32 = 4
+    case dsdU32 = 5
+
+    var sampleBytes: Int { self == .float64 ? 8 : 4 }
+}
+
+public final class SDMProbeShmWriter {
+    public static let magic: UInt32 = 0x53444D50 // 'SDMP'
+    public static let version: UInt32 = 1
+    public static let headerSize: Int = 64
+
+    private var fd: Int32 = -1
+    private var basePtr: UnsafeMutableRawPointer?
+    private var mappedBytes: Int = 0
+    private let shmName: String
+    private let capacityFrames: UInt64
+    private let frameBytes: Int
+    private var writeCursor: UInt64 = 0
+    private var generation: UInt64 = 1
+
+    public init?(shmFD: Int32, name: String, sampleRate: UInt32, channels: UInt16, dtype: SDMPDType, capacityFrames: UInt64 = 131072) {
+        self.shmName = name.hasPrefix("/") ? name : "/\\(name)"
+        self.capacityFrames = capacityFrames
+        self.frameBytes = dtype.sampleBytes * Int(channels)
+        self.mappedBytes = Self.headerSize + Int(capacityFrames) * frameBytes
+
+        guard shmFD >= 0 else { return nil }
+        guard ftruncate(shmFD, off_t(mappedBytes)) == 0 else { Darwin.close(shmFD); return nil }
+
+        let ptr = mmap(nil, mappedBytes, PROT_READ | PROT_WRITE, MAP_SHARED, shmFD, 0)
+        guard ptr != MAP_FAILED, let validPtr = ptr else { Darwin.close(shmFD); return nil }
+
+        self.fd = shmFD
+        self.basePtr = validPtr
+        memset(validPtr, 0, Self.headerSize)
+        validPtr.storeBytes(of: Self.magic.littleEndian, toByteOffset: 0, as: UInt32.self)
+        validPtr.storeBytes(of: Self.version.littleEndian, toByteOffset: 4, as: UInt32.self)
+        validPtr.storeBytes(of: sampleRate.littleEndian, toByteOffset: 8, as: UInt32.self)
+        validPtr.storeBytes(of: channels.littleEndian, toByteOffset: 12, as: UInt16.self)
+        validPtr.storeBytes(of: dtype.rawValue.littleEndian, toByteOffset: 14, as: UInt16.self)
+        validPtr.storeBytes(of: capacityFrames.littleEndian, toByteOffset: 16, as: UInt64.self)
+        validPtr.storeBytes(of: UInt64(0).littleEndian, toByteOffset: 24, as: UInt64.self)
+        validPtr.storeBytes(of: generation.littleEndian, toByteOffset: 32, as: UInt64.self)
+        OSMemoryBarrier()
+    }
+
+    public func pushRT(_ framesPtr: UnsafeRawPointer, frameCount: UInt64) {
+        guard let base = basePtr, frameCount > 0 else { return }
+        let ring = base.advanced(by: Self.headerSize)
+        let idx = writeCursor % capacityFrames
+        let first = min(frameCount, capacityFrames - idx)
+        memcpy(ring.advanced(by: Int(idx) * frameBytes), framesPtr, Int(first) * frameBytes)
+        let rem = frameCount - first
+        if rem > 0 {
+            memcpy(ring, framesPtr.advanced(by: Int(first) * frameBytes), Int(rem) * frameBytes)
+        }
+        OSMemoryBarrier()
+        writeCursor &+= frameCount
+        base.storeBytes(of: writeCursor.littleEndian, toByteOffset: 24, as: UInt64.self)
+    }
+
+    public func close(unlink: Bool = true) {
+        if let base = basePtr { munmap(base, mappedBytes); basePtr = nil }
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+        if unlink { shm_unlink(shmName) }
+    }
+
+    deinit { close(unlink: true) }
+}
+"""
+    elif lang == "rust":
+        filename = "sdmp_shm.rs"
+        code = """// sdmp_shm.rs — SDMP v1 Lock-Free POSIX Shared Memory Probe Header (64 bytes, #[repr(C)])
+// Compatible with sdm-lab-audio-mcp `dsp_tap_shm` (`shm:///sdm_probe_<name>`).
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const SDMP_MAGIC: u32 = 0x5344_4D50; // 'SDMP'
+pub const SDMP_VERSION: u32 = 1;
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug)]
+pub enum SdmpDType {
+    Float32 = 1,
+    Float64 = 2,
+    Int32 = 3,
+    Dop32 = 4,
+    DsdU32 = 5,
+}
+
+#[repr(C)]
+pub struct SdmpHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub dtype_code: u16,
+    pub capacity_frames: u64,
+    pub write_frame_cursor: AtomicU64,
+    pub stream_generation: AtomicU64,
+    pub reserved: [u8; 24],
+}
+
+const _: () = assert!(std::mem::size_of::<SdmpHeader>() == 64);
+
+/// Real-time safe lock-free ring push into mapped ring slice following `SdmpHeader`.
+pub unsafe fn sdmp_push_rt(hdr: &SdmpHeader, ring: *mut u8, frame_bytes: usize, src: &[u8], n_frames: u64) {
+    if n_frames == 0 { return; }
+    let cap = hdr.capacity_frames;
+    let cur = hdr.write_frame_cursor.load(Ordering::Relaxed);
+    let idx = (cur % cap) as usize;
+    let first = (n_frames.min(cap - (idx as u64))) as usize;
+    let first_bytes = first * frame_bytes;
+    std::ptr::copy_nonoverlapping(src.as_ptr(), ring.add(idx * frame_bytes), first_bytes);
+    let rem = (n_frames as usize) - first;
+    if rem > 0 {
+        std::ptr::copy_nonoverlapping(src.as_ptr().add(first_bytes), ring, rem * frame_bytes);
+    }
+    hdr.write_frame_cursor.store(cur.wrapping_add(n_frames), Ordering::Release);
+}
+"""
+    else:
+        raise ValueError(f"Unsupported language '{language}'. Use 'c', 'swift', or 'rust'.")
+
+    return {
+        "language": lang,
+        "recommended_filename": filename,
+        "header_size_bytes": SHM_HEADER_STRUCT.size,
+        "magic_hex": f"0x{SHM_MAGIC:08X}",
+        "version": SHM_VERSION,
+        "dtype_codes": SHM_DTYPE_CODE_TO_NAME,
+        "template_code": code,
+    }
+
+
 def _split_device_uid_and_name(device: str | int | None) -> tuple[str | None, str | None]:
     if not isinstance(device, str) or not device.strip():
         return None, None
@@ -577,6 +1102,12 @@ def capture_single_probe_with_meta(
     if st == "dsp_tap_file":
         arr, sr, enc = _capture_from_dsp_file(probe, duration_s=duration_s)
         return arr, sr, enc, {}
+
+    if st == "http_stream":
+        return _capture_from_http_stream(probe, duration_s=duration_s)
+
+    if st == "sdm_ctl_remote":
+        return _capture_from_sdm_ctl_remote(probe, duration_s=duration_s)
 
     raise ValueError(f"Unsupported probe source_type: {st}")
 
@@ -692,7 +1223,7 @@ class _SingleProbeBackgroundRunner:
             self._thread.start()
             return
 
-        if st == "dsp_tap_file":
+        if st in ("dsp_tap_file", "http_stream", "sdm_ctl_remote"):
             return
 
         raise ValueError(f"Unsupported source_type for session: {st}")
@@ -746,6 +1277,14 @@ class _SingleProbeBackgroundRunner:
 
         if st == "dsp_tap_file":
             arr, sr, _ = _capture_from_dsp_file(self.probe, duration_s=0.0)
+            self.sample_rate = sr
+            if arr.shape[0] > 0:
+                sf.write(str(self.out_wav), arr.astype(np.float32), sr, subtype="FLOAT")
+                return arr, sr, str(self.out_wav)
+            return arr, sr, None
+
+        if st in ("http_stream", "sdm_ctl_remote"):
+            arr, sr, _, _ = capture_single_probe_with_meta(self.probe, duration_s=min(self.max_duration_s, 10.0))
             self.sample_rate = sr
             if arr.shape[0] > 0:
                 sf.write(str(self.out_wav), arr.astype(np.float32), sr, subtype="FLOAT")

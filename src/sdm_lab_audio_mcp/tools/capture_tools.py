@@ -11,9 +11,10 @@ import numpy as np
 from sdm_lab_audio_mcp.audio.capture import (
     CaptureSession,
     LabState,
-    load_audio_file,
+    load_audio_for_glitch_audit,
     save_artifacts,
 )
+from sdm_lab_audio_mcp.audio.dsd import demodulate_dsd_to_pcm, is_1bit_bipolar_dsd
 from sdm_lab_audio_mcp.audio.generator import (
     generate_997hz,
     generate_ccif_imd,
@@ -21,7 +22,7 @@ from sdm_lab_audio_mcp.audio.generator import (
     generate_sine,
     generate_smpte_imd,
 )
-from sdm_lab_audio_mcp.audio.probes import capture_single_probe
+from sdm_lab_audio_mcp.audio.probes import capture_single_probe_with_meta
 from sdm_lab_audio_mcp.dsp.glitches import detect_digital_clipping
 from sdm_lab_audio_mcp.dsp.glitches import detect_glitches as _detect_glitches
 from sdm_lab_audio_mcp.dsp.plots import render_glitch_cards_png
@@ -189,17 +190,20 @@ def register_capture_tools(mcp: Any, state: LabState) -> None:
         """Detect clicks, phase discontinuities, DC plateau jumps, mute dropouts, inter-track clicks + optional ±5 ms zoom oscillogram cards."""
         p = state.active_profile
         artifact_wav = wav_path
+        detected_enc = "pcm"
+        dop_raw_i32: np.ndarray | None = None
+        dop_pcm_sr: int | None = None
         try:
             if artifact_wav is not None:
-                samples, sr = load_audio_file(artifact_wav)
+                samples, sr, detected_enc, dop_raw_i32, dop_pcm_sr = load_audio_for_glitch_audit(artifact_wav)
             elif probe_id is not None:
                 probe = state.probes.get(probe_id)
                 last = state.probes.last_captures.get(probe_id)
                 if not capture_fresh and last and last.get("wav_path"):
                     artifact_wav = str(last["wav_path"])
-                    samples, sr = load_audio_file(artifact_wav)
+                    samples, sr, detected_enc, dop_raw_i32, dop_pcm_sr = load_audio_for_glitch_audit(artifact_wav)
                 else:
-                    samples, sr = capture_single_probe(
+                    samples, sr, detected_enc, _ = capture_single_probe_with_meta(
                         probe,
                         duration_s=duration_s,
                         artifact_dir=state.artifact_dir,
@@ -213,7 +217,7 @@ def register_capture_tools(mcp: Any, state: LabState) -> None:
                     artifact_wav = bundle.wav_path
             elif state.last_artifact_wav is not None and not capture_fresh:
                 artifact_wav = state.last_artifact_wav
-                samples, sr = load_audio_file(artifact_wav)
+                samples, sr, detected_enc, dop_raw_i32, dop_pcm_sr = load_audio_for_glitch_audit(artifact_wav)
             else:
                 samples, sr = state.get_backend().capture(duration_s=duration_s)
                 bundle = save_artifacts(
@@ -240,6 +244,9 @@ def register_capture_tools(mcp: Any, state: LabState) -> None:
             mute_threshold_dbfs=mute_threshold_dbfs,
             mute_min_ms=mute_min_ms,
             boundary_timestamps_s=boundary_timestamps_s,
+            detected_encoding=detected_enc,
+            dop_raw_int32=dop_raw_i32,
+            dop_pcm_sample_rate=dop_pcm_sr,
         )
         anomalies = res["anomalies"]
         has_critical = any(a.severity == "critical" for a in anomalies)
@@ -249,9 +256,12 @@ def register_capture_tools(mcp: Any, state: LabState) -> None:
         if render_glitch_cards and anomalies:
             stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")[:21]
             cards_png = state.artifact_dir / f"glitch_cards_{probe_id or p.name}_{stamp}.png"
+            card_sig, card_sr = samples, sr
+            if res["metrics"].get("demodulated_for_glitch_scan") or is_1bit_bipolar_dsd(samples, sr):
+                card_sig, card_sr = demodulate_dsd_to_pcm(samples, int(round(sr)), cutoff_hz=35000.0)
             written = render_glitch_cards_png(
-                samples,
-                sample_rate=sr,
+                card_sig,
+                sample_rate=card_sr,
                 anomalies=anomalies,
                 output_png=cards_png,
                 window_ms=glitch_card_window_ms,

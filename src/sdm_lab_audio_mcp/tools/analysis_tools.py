@@ -9,7 +9,12 @@ from typing import Any
 
 import numpy as np
 
-from sdm_lab_audio_mcp.audio.capture import LabState, load_audio_file, save_artifacts
+from sdm_lab_audio_mcp.audio.capture import (
+    LabState,
+    load_audio_file,
+    load_audio_file_with_meta,
+    save_artifacts,
+)
 from sdm_lab_audio_mcp.audio.generator import (
     generate_997hz,
     generate_ccif_imd,
@@ -17,7 +22,10 @@ from sdm_lab_audio_mcp.audio.generator import (
     generate_sine,
     generate_smpte_imd,
 )
-from sdm_lab_audio_mcp.audio.probes import capture_single_probe
+from sdm_lab_audio_mcp.audio.probes import capture_single_probe_with_meta
+from sdm_lab_audio_mcp.dsp.bit_audit import audit_pcm_wav_file
+from sdm_lab_audio_mcp.dsp.dynamics import measure_dynamics_and_lufs
+from sdm_lab_audio_mcp.dsp.filter_char import characterize_oversampler_filter
 from sdm_lab_audio_mcp.dsp.freq_response import measure_log_sweep_response
 from sdm_lab_audio_mcp.dsp.grid_check import verify_sample_rate_grid
 from sdm_lab_audio_mcp.dsp.metrics import (
@@ -33,6 +41,7 @@ from sdm_lab_audio_mcp.dsp.plots import (
 from sdm_lab_audio_mcp.dsp.track_monitor import (
     analyze_track_session as _analyze_track_session,
 )
+from sdm_lab_audio_mcp.dsp.transitions import analyze_live_transitions_signal
 from sdm_lab_audio_mcp.models import ArtifactBundle, CoreAudioEvent, ErrorDetail, LabResponse
 
 
@@ -51,7 +60,7 @@ def _error_response(state: LabState, code: str, message: str, hint: str | None =
     )
 
 
-def _acquire_audio(
+def _acquire_audio_with_meta(
     state: LabState,
     wav_path: str | None,
     duration_s: float,
@@ -59,19 +68,19 @@ def _acquire_audio(
     prefix: str,
     probe_id: str | None = None,
     capture_fresh: bool = False,
-) -> tuple[np.ndarray, int, str | None]:
+) -> tuple[np.ndarray, int, str | None, str]:
     if wav_path is not None:
-        samples, sr = load_audio_file(wav_path)
-        return samples, sr, wav_path
+        samples, sr, enc = load_audio_file_with_meta(wav_path)
+        return samples, sr, wav_path, enc
 
     if probe_id is not None:
         probe = state.probes.get(probe_id)
         last = state.probes.last_captures.get(probe_id)
         if not capture_fresh and last and last.get("wav_path"):
             p_wav = str(last["wav_path"])
-            samples, sr = load_audio_file(p_wav)
-            return samples, sr, p_wav
-        samples, sr = capture_single_probe(
+            samples, sr, enc = load_audio_file_with_meta(p_wav)
+            return samples, sr, p_wav, str(last.get("detected_encoding") or enc)
+        samples, sr, enc, _ = capture_single_probe_with_meta(
             probe,
             duration_s=duration_s,
             artifact_dir=state.artifact_dir,
@@ -85,11 +94,12 @@ def _acquire_audio(
         state.probes.last_captures[probe_id] = {
             "wav_path": bundle.wav_path,
             "sample_rate": sr,
+            "detected_encoding": enc,
             "stage": probe.stage,
             "order": probe.order,
         }
         state.last_artifact_wav = bundle.wav_path
-        return samples, sr, bundle.wav_path
+        return samples, sr, bundle.wav_path, enc
 
     p = state.active_profile
     backend = state.get_backend()
@@ -105,7 +115,28 @@ def _acquire_audio(
         prefix=f"{prefix}_{p.name}",
     )
     state.last_artifact_wav = bundle.wav_path
-    return samples, sr, bundle.wav_path
+    return samples, sr, bundle.wav_path, "pcm"
+
+
+def _acquire_audio(
+    state: LabState,
+    wav_path: str | None,
+    duration_s: float,
+    stimulus: np.ndarray | None,
+    prefix: str,
+    probe_id: str | None = None,
+    capture_fresh: bool = False,
+) -> tuple[np.ndarray, int, str | None]:
+    samples, sr, art_path, _ = _acquire_audio_with_meta(
+        state,
+        wav_path=wav_path,
+        duration_s=duration_s,
+        stimulus=stimulus,
+        prefix=prefix,
+        probe_id=probe_id,
+        capture_fresh=capture_fresh,
+    )
+    return samples, sr, art_path
 
 
 def _status_from_anomalies(anomalies: list[Any], passed: bool = True) -> str:
@@ -195,6 +226,7 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
             artifacts=ArtifactBundle(wav_path=art_path, png_path=plot_png_str),
         )
 
+
     @mcp.tool()
     def measure_modulator(
         expected_freq_hz: float | None = 997.0,
@@ -218,7 +250,7 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
             )
 
         try:
-            samples, sr, art_path = _acquire_audio(
+            samples, sr, art_path, enc = _acquire_audio_with_meta(
                 state,
                 wav_path=wav_path,
                 duration_s=duration_s,
@@ -234,6 +266,7 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
                 audio_band_hz=p.audio_band_hz,
                 window=window,
                 calibration_offset_db=p.calibration_offset_db,
+                detected_encoding=enc,
             )
             plot_png_str: str | None = None
             if render_plot:
@@ -268,6 +301,7 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
             artifact_path=plot_png_str or art_path,
             artifacts=ArtifactBundle(wav_path=art_path, png_path=plot_png_str),
         )
+
 
     @mcp.tool()
     def verify_grid(
@@ -413,6 +447,7 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
             artifacts=ArtifactBundle(wav_path=art_path, png_path=plot_png_str),
         )
 
+
     @mcp.tool()
     def analyze_track_session(
         session_id: str | None = None,
@@ -491,9 +526,15 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
         probe_id: str | None = None,
         capture_fresh: bool = False,
         passband_warn_db: float = 0.5,
+        expected_biquads: list[dict[str, Any]] | None = None,
+        target_curve_hz_db: list[list[float]] | None = None,
+        biquad_sample_rate: int | None = None,
+        evaluate_flatness: bool = True,
+        target_tolerance_db: float = 0.25,
+        align_target_gain: bool = False,
         render_plot: bool = True,
     ) -> LabResponse:
-        """Run a logarithmic sine sweep (or analyze a captured sweep WAV/probe) and return frequency-response deviations at checkpoints (e.g. 20/40/80 kHz) + Bode plot."""
+        """Run or analyze a log sine sweep (supports cross-rate Ref->DUT, DSD DUT, group delay, & analytical RBJ EQ target verification)."""
         p = state.active_profile
         eff_end = f_end_hz if f_end_hz is not None else min(p.sample_rate * 0.47, 90000.0)
         stim = None
@@ -518,10 +559,12 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
                 capture_fresh=capture_fresh,
             )
             ref_sig = None
+            ref_sr: int | None = None
             if reference_wav_path is not None:
-                ref_sig, _ = load_audio_file(reference_wav_path)
-            elif stim is not None and sr == p.sample_rate:
+                ref_sig, ref_sr = load_audio_file(reference_wav_path)
+            elif stim is not None:
                 ref_sig = stim
+                ref_sr = int(p.sample_rate)
 
             res = measure_log_sweep_response(
                 samples,
@@ -530,10 +573,17 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
                 f_end_hz=f_end_hz,
                 sweep_duration_s=duration_s if (play_stimulus or reference_wav_path is None) else None,
                 reference_signal=ref_sig,
+                reference_sample_rate=ref_sr,
                 ref_freq_hz=ref_freq_hz,
                 checkpoints_hz=checkpoints_hz,
                 passband_warn_db=passband_warn_db,
                 sweep_amplitude_dbfs=amplitude_dbfs,
+                expected_biquads=expected_biquads,
+                target_curve_hz_db=target_curve_hz_db,
+                biquad_sample_rate=biquad_sample_rate,
+                evaluate_flatness=evaluate_flatness,
+                target_tolerance_db=target_tolerance_db,
+                align_target_gain=align_target_gain,
             )
             plot_png_str: str | None = None
             if render_plot:
@@ -564,3 +614,201 @@ def register_analysis_tools(mcp: Any, state: LabState) -> None:
             artifact_path=plot_png_str or art_path,
             artifacts=ArtifactBundle(wav_path=art_path, png_path=plot_png_str),
         )
+
+    @mcp.tool()
+    def analyze_live_transitions(
+        transition_timestamps_s: list[float] | None = None,
+        wav_path: str | None = None,
+        probe_id: str | None = None,
+        capture_fresh: bool = False,
+        duration_s: float = 2.0,
+        window_pre_ms: float = 150.0,
+        window_post_ms: float = 150.0,
+        transient_half_window_ms: float = 25.0,
+        expected_freq_hz: float | None = 997.0,
+    ) -> LabResponse:
+        """Diagnose live DSP parameter/track toggles around transition_timestamps_s: gain step, slew rate, phase/delay-line jump, zero dropouts, clicks, & per-interval SINAD."""
+        p = state.active_profile
+        try:
+            samples, sr, art_path = _acquire_audio(
+                state,
+                wav_path=wav_path,
+                duration_s=duration_s,
+                stimulus=None,
+                prefix="transitions",
+                probe_id=probe_id,
+                capture_fresh=capture_fresh,
+            )
+            res = analyze_live_transitions_signal(
+                samples,
+                sample_rate=sr,
+                transition_timestamps_s=transition_timestamps_s,
+                window_pre_ms=window_pre_ms,
+                window_post_ms=window_post_ms,
+                transient_half_window_ms=transient_half_window_ms,
+                expected_freq_hz=expected_freq_hz,
+                calibration_offset_db=p.calibration_offset_db,
+            )
+        except Exception as exc:
+            return _error_response(state, code="TRANSITIONS_ANALYSIS_FAILED", message=str(exc))
+
+        status = _status_from_anomalies(res["anomalies"])
+        return LabResponse(
+            status=status,
+            profile=probe_id or p.name,
+            backend=p.backend,
+            sample_rate=sr,
+            source_mode=p.source_mode,
+            metrics=res["metrics"],
+            anomalies=res["anomalies"],
+            artifact_path=art_path,
+            artifacts=ArtifactBundle(wav_path=art_path),
+        )
+
+    @mcp.tool()
+    def audit_pcm_bit_activity(
+        wav_path: str | None = None,
+        probe_id: str | None = None,
+        reference_wav_path: str | None = None,
+        expected_bit_depth: int | None = None,
+    ) -> LabResponse:
+        """Audit integer PCM bit activity [0..31] (20-bit R2R LSB zero-mask, stuck bits, truncation) & optional Bit-Exact Identity diff."""
+        p = state.active_profile
+        target_wav = wav_path
+        if target_wav is None and probe_id is not None:
+            last = state.probes.last_captures.get(probe_id)
+            if last and last.get("wav_path"):
+                target_wav = str(last["wav_path"])
+        if target_wav is None:
+            target_wav = state.last_artifact_wav
+        if target_wav is None:
+            return _error_response(
+                state,
+                code="NO_AUDIO_FILE",
+                message="Provide wav_path or probe_id with a captured WAV file.",
+            )
+
+        try:
+            res = audit_pcm_wav_file(
+                target_wav,
+                reference_wav_path=reference_wav_path,
+                expected_bit_depth=expected_bit_depth,
+            )
+        except Exception as exc:
+            return _error_response(state, code="BIT_AUDIT_FAILED", message=str(exc))
+
+        status = _status_from_anomalies(res["anomalies"])
+        return LabResponse(
+            status=status,
+            profile=probe_id or p.name,
+            backend=p.backend,
+            sample_rate=int(res["metrics"].get("sample_rate", p.sample_rate)),
+            source_mode=p.source_mode,
+            metrics=res["metrics"],
+            anomalies=res["anomalies"],
+            artifact_path=target_wav,
+            artifacts=ArtifactBundle(wav_path=target_wav),
+        )
+
+    @mcp.tool()
+    def measure_dynamics_lufs_isp(
+        wav_path: str | None = None,
+        input_wav_path: str | None = None,
+        probe_id: str | None = None,
+        capture_fresh: bool = False,
+        duration_s: float = 3.0,
+        true_peak_limit_dbtp: float = 0.0,
+        trace_points: int = 48,
+    ) -> LabResponse:
+        """Measure ITU-R BS.1770-4 LUFS/LRA, 16x Sinc True Peak, clipped plateaus, Crest/TT-DR, & optional input->output DRC/De-Esser/De-Clipper trace."""
+        p = state.active_profile
+        try:
+            samples, sr, art_path = _acquire_audio(
+                state,
+                wav_path=wav_path,
+                duration_s=duration_s,
+                stimulus=None,
+                prefix="dynamics",
+                probe_id=probe_id,
+                capture_fresh=capture_fresh,
+            )
+            in_sig = in_sr = None
+            if input_wav_path is not None:
+                in_sig, in_sr = load_audio_file(input_wav_path)
+            res = measure_dynamics_and_lufs(
+                samples,
+                sample_rate=sr,
+                input_signal=in_sig,
+                input_sample_rate=in_sr,
+                true_peak_limit_dbtp=true_peak_limit_dbtp,
+                trace_points=trace_points,
+            )
+        except Exception as exc:
+            return _error_response(state, code="DYNAMICS_MEASURE_FAILED", message=str(exc))
+
+        status = _status_from_anomalies(res["anomalies"])
+        return LabResponse(
+            status=status,
+            profile=probe_id or p.name,
+            backend=p.backend,
+            sample_rate=sr,
+            source_mode=p.source_mode,
+            metrics=res["metrics"],
+            anomalies=res["anomalies"],
+            artifact_path=art_path,
+            artifacts=ArtifactBundle(wav_path=art_path),
+        )
+
+    @mcp.tool()
+    def measure_oversampler_filter(
+        wav_path: str | None = None,
+        reference_wav_path: str | None = None,
+        probe_id: str | None = None,
+        capture_fresh: bool = False,
+        duration_s: float = 1.0,
+        input_sample_rate: int | None = None,
+        mode: str = "auto",
+        impulse_input_timestamp_s: float | None = None,
+        stopband_start_hz: float | None = None,
+    ) -> LabResponse:
+        """Characterize FIR/ASRC oversampler filters: Linear vs Minimum-Phase, pre-ringing ratio/duration, group delay, passband ripple, & stopband image rejection."""
+        p = state.active_profile
+        try:
+            samples, sr, art_path = _acquire_audio(
+                state,
+                wav_path=wav_path,
+                duration_s=duration_s,
+                stimulus=None,
+                prefix="filter_char",
+                probe_id=probe_id,
+                capture_fresh=capture_fresh,
+            )
+            ref_sig = ref_sr = None
+            if reference_wav_path is not None:
+                ref_sig, ref_sr = load_audio_file(reference_wav_path)
+            res = characterize_oversampler_filter(
+                samples,
+                sample_rate=sr,
+                input_sample_rate=input_sample_rate,
+                mode=mode,
+                reference_signal=ref_sig,
+                reference_sample_rate=ref_sr,
+                impulse_input_timestamp_s=impulse_input_timestamp_s,
+                stopband_start_hz=stopband_start_hz,
+            )
+        except Exception as exc:
+            return _error_response(state, code="FILTER_CHAR_FAILED", message=str(exc))
+
+        status = _status_from_anomalies(res["anomalies"])
+        return LabResponse(
+            status=status,
+            profile=probe_id or p.name,
+            backend=p.backend,
+            sample_rate=sr,
+            source_mode=p.source_mode,
+            metrics=res["metrics"],
+            anomalies=res["anomalies"],
+            artifact_path=art_path,
+            artifacts=ArtifactBundle(wav_path=art_path),
+        )
+

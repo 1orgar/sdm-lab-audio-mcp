@@ -7,6 +7,11 @@ from typing import Any
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
+from sdm_lab_audio_mcp.audio.dsd import (
+    audit_dop_int32_container,
+    demodulate_dsd_to_pcm,
+    is_1bit_bipolar_dsd,
+)
 from sdm_lab_audio_mcp.dsp.windowing import ensure_2d, linear_to_db
 from sdm_lab_audio_mcp.models import Anomaly
 
@@ -134,23 +139,113 @@ def detect_glitches(
     boundary_timestamps_s: list[float] | None = None,
     boundary_window_s: float = 0.25,
     top_n: int = 25,
+    detected_encoding: str = "pcm",
+    dop_raw_int32: np.ndarray | None = None,
+    dop_pcm_sample_rate: int | None = None,
+    demod_cutoff_hz: float = 35000.0,
 ) -> dict[str, Any]:
-    """Detect clicks, phase discontinuities, DC jumps, mute dropouts, and inter-track clicks."""
+    """Detect clicks, phase discontinuities, DC jumps, mute dropouts, inter-track clicks, and DoP/DSD integrity issues."""
     arr = ensure_2d(signal)
-    n_samples, n_channels = arr.shape
-    sr = float(sample_rate)
-    duration_s = n_samples / sr
-    boundaries = sorted(boundary_timestamps_s or [])
+    sr_orig = float(sample_rate)
+    orig_duration_s = arr.shape[0] / sr_orig
 
     anomalies: list[Anomaly] = []
-    counts = {
+    counts: dict[str, int] = {
         "click": 0,
         "inter_track_click": 0,
         "phase_discontinuity": 0,
         "dc_jump": 0,
         "mute_dropout": 0,
         "clip": 0,
+        "dop_marker_discontinuity": 0,
+        "dop_zero_word_corruption": 0,
+        "dop_silence_pattern_dropout": 0,
     }
+
+    # ------------------------------------------------------------------
+    # 0. Native DoP container word-level integrity audit (0x05 <-> 0xFA)
+    # ------------------------------------------------------------------
+    dop_audit: dict[str, Any] | None = None
+    if dop_raw_int32 is not None and dop_pcm_sample_rate is not None and dop_pcm_sample_rate > 0:
+        dop_audit = audit_dop_int32_container(dop_raw_int32, int(dop_pcm_sample_rate))
+        if dop_audit.get("is_dop"):
+            for item in dop_audit.get("marker_discontinuities", []):
+                counts["dop_marker_discontinuity"] += 1
+                anomalies.append(
+                    Anomaly(
+                        kind="dop_marker_discontinuity",
+                        severity="critical",
+                        timestamp_s=round(float(item["timestamp_s"]), 5),
+                        channel=int(item["channel"]),
+                        details=(
+                            f"DoP 0x05/0xFA alternation break on ch{item['channel']} at frame "
+                            f"{item['frame_index']} ({item['timestamp_s']:.5f}s): "
+                            f"observed {item['observed_marker']} ({item['run_frames']} frame(s))"
+                        ),
+                    )
+                )
+            for item in dop_audit.get("zero_word_corruptions", []):
+                counts["dop_zero_word_corruption"] += 1
+                anomalies.append(
+                    Anomaly(
+                        kind="dop_zero_word_corruption",
+                        severity="critical",
+                        timestamp_s=round(float(item["timestamp_s"]), 5),
+                        channel=int(item["channel"]),
+                        details=(
+                            f"DoP zero PCM word (0x00000000) mid-stream on ch{item['channel']} at frame "
+                            f"{item['frame_index']} ({item['timestamp_s']:.5f}s, {item['run_frames']} frame(s))"
+                        ),
+                    )
+                )
+            for item in dop_audit.get("silence_pattern_runs", []):
+                counts["dop_silence_pattern_dropout"] += 1
+                anomalies.append(
+                    Anomaly(
+                        kind="dop_silence_pattern_dropout",
+                        severity="warn",
+                        timestamp_s=round(float(item["timestamp_s"]), 5),
+                        channel=int(item["channel"]),
+                        details=(
+                            f"Mid-stream DSD silence pattern {item['pattern']} on ch{item['channel']} at frame "
+                            f"{item['frame_index']} ({item['timestamp_s']:.5f}s, {item['run_frames']} frames)"
+                        ),
+                    )
+                )
+
+    # ------------------------------------------------------------------
+    # 0b. Linear-phase FIR demodulation (35 kHz, >140 dB @ >70 kHz) for 1-bit DSD/DoP
+    # ------------------------------------------------------------------
+    is_dsd = (
+        detected_encoding in ("dop", "dsf", "dff", "dsd_u32", "dsd_u32_be", "dsd_u32_le")
+        or (dop_audit is not None and bool(dop_audit.get("is_dop")))
+        or is_1bit_bipolar_dsd(arr, sr_orig)
+    )
+    demodulated_for_glitch_scan = False
+    demod_sr: int | None = None
+    time_offset_s = 0.0
+    if is_dsd:
+        demod_arr, demod_sr = demodulate_dsd_to_pcm(
+            arr,
+            sample_rate_dsd=int(round(sr_orig)),
+            cutoff_hz=demod_cutoff_hz,
+        )
+        # Trim FIR edge transient (~1.5 ms) so filter startup/tail never creates false clicks
+        edge_n = min(demod_arr.shape[0] // 12, int(round(demod_sr * 0.002)))
+        if demod_arr.shape[0] > 2 * edge_n + 64:
+            arr = demod_arr[edge_n : demod_arr.shape[0] - edge_n]
+            time_offset_s = edge_n / float(demod_sr)
+        else:
+            arr = demod_arr
+        sr = float(demod_sr)
+        demodulated_for_glitch_scan = True
+    else:
+        sr = sr_orig
+
+    n_samples, n_channels = arr.shape
+    duration_s = orig_duration_s
+    boundaries = sorted(boundary_timestamps_s or [])
+
     max_abs_d1 = 0.0
     max_abs_d2 = 0.0
     total_clipped_samples = 0
@@ -212,7 +307,7 @@ def detect_glitches(
                 for cluster in clusters:
                     best_i = int(cluster[int(np.argmax(d2[cluster]))])
                     sample_idx = best_i + 1  # center sample of 2nd diff
-                    ts = sample_idx / sr
+                    ts = sample_idx / sr + time_offset_s
                     spike_val = float(d2[best_i])
                     z_val = spike_val / float(local_scale[best_i])
                     spike_db = linear_to_db(spike_val)
@@ -270,7 +365,16 @@ def detect_glitches(
 
             if x_dec.shape[0] > 32 and sr_dec > 20.0:
                 sos = butter(4, 4.0, btype="low", fs=sr_dec, output="sos")
-                dc_trace = sosfiltfilt(sos, x_dec)
+                # Pad with 50 ms local mean (NOT single-sample x_dec[0]!) so a non-zero
+                # instantaneous sine phase at t=0 never causes 4 Hz LPF startup ringing.
+                edge_mean_n = min(x_dec.shape[0] // 4, max(8, int(round(0.050 * sr_dec))))
+                pad_n = max(32, int(round(0.250 * sr_dec)))
+                left_dc = float(np.mean(x_dec[:edge_mean_n]))
+                right_dc = float(np.mean(x_dec[-edge_mean_n:]))
+                padded_dec = np.concatenate(
+                    [np.full(pad_n, left_dc), x_dec, np.full(pad_n, right_dc)]
+                )
+                dc_trace = sosfiltfilt(sos, padded_dec, padtype=None)[pad_n : pad_n + x_dec.shape[0]]
             else:
                 dc_trace = x_dec
 
@@ -295,7 +399,7 @@ def detect_glitches(
                 mad_l = 1.4826 * float(np.median(np.abs(left - med_l)))
                 mad_r = 1.4826 * float(np.median(np.abs(right - med_r)))
                 if max(mad_l, mad_r) < 0.35 * delta:
-                    dc_candidates.append((center / sr_dec, delta))
+                    dc_candidates.append((center / sr_dec + time_offset_s, delta))
 
             # Merge nearby candidate centers within 0.45 s, retaining peak step magnitude
             if dc_candidates:
@@ -352,8 +456,8 @@ def detect_glitches(
                             j += 1
                         run_len = j - i
                         run_s = (run_len * mute_frame) / sr
-                        ts_start = (i * mute_frame) / sr
-                        ts_mid = ((i + j) * 0.5 * mute_frame) / sr
+                        ts_start = (i * mute_frame) / sr + time_offset_s
+                        ts_mid = ((i + j) * 0.5 * mute_frame) / sr + time_offset_s
                         # Ignore intentional inter-track gaps longer than max_dropout_s or at track boundaries
                         if run_len >= min_frames and run_s <= max_dropout_s and _near_boundary(ts_mid) is None:
                             counts["mute_dropout"] += 1
@@ -398,7 +502,7 @@ def detect_glitches(
             c_ends = np.flatnonzero(edges_c == -1)
             last_clip_s = -10.0
             for s_idx, e_idx in zip(c_starts, c_ends, strict=True):
-                ts = float(s_idx) / sr
+                ts = float(s_idx) / sr + time_offset_s
                 if ts - last_clip_s < cooldown_ms / 1000.0:
                     continue
                 last_clip_s = ts
@@ -424,10 +528,19 @@ def detect_glitches(
     anomalies.sort(key=lambda a: (sev_rank.get(a.severity, 3), a.timestamp_s or 0.0))
     total_glitches = sum(counts.values())
 
+    eff_encoding = (
+        "dop"
+        if (dop_audit and dop_audit.get("is_dop"))
+        else (detected_encoding if not is_dsd or detected_encoding != "pcm" else "dsd_1bit")
+    )
     return {
         "metrics": {
             "duration_s": round(duration_s, 4),
             "channels": n_channels,
+            "detected_encoding": eff_encoding,
+            "demodulated_for_glitch_scan": demodulated_for_glitch_scan,
+            "demodulated_sample_rate": demod_sr,
+            "dop_container_audit": dop_audit if (dop_audit and dop_audit.get("is_dop")) else None,
             "total_glitches": total_glitches,
             "glitch_free": total_glitches == 0,
             "clipped_samples": total_clipped_samples,
@@ -440,6 +553,9 @@ def detect_glitches(
                 "dc_plateau_jumps": counts["dc_jump"],
                 "mute_dropouts": counts["mute_dropout"],
                 "hard_clip_events": counts["clip"],
+                "dop_marker_discontinuities": counts["dop_marker_discontinuity"],
+                "dop_zero_word_corruptions": counts["dop_zero_word_corruption"],
+                "dop_silence_pattern_dropouts": counts["dop_silence_pattern_dropout"],
             },
         },
         "anomalies": anomalies[:top_n],

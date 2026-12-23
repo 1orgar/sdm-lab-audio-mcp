@@ -21,7 +21,15 @@ import numpy as np
 from scipy.ndimage import median_filter
 from scipy.signal import stft
 
-from sdm_lab_audio_mcp.dsp.windowing import ensure_2d, make_window
+from sdm_lab_audio_mcp.dsp.spurs import _log_detrended_prominence_and_q
+from sdm_lab_audio_mcp.dsp.windowing import (
+    compute_rfft_spectrum,
+    ensure_2d,
+    integrate_lobe_power,
+    interpolate_peak,
+    make_window,
+    power_to_dbfs_sine,
+)
 from sdm_lab_audio_mcp.models import Anomaly
 
 TOOL_BRAND = "sdm-lab-audio-mcp"
@@ -280,7 +288,7 @@ def summarize_spectrogram(
                 "median_dbfs": round(med_bin, 2),
             }
 
-    # Persistent tonal ridges (median across time vs local frequency median floor)
+    # Persistent tonal ridges (median across time vs local log2(f) NTF-detrended floor + Q filter)
     time_med_db = np.median(sub_db, axis=1)
     k_size = min(max(15, (sub_freqs.size // 40) | 1), 81)
     if k_size % 2 == 0:
@@ -291,19 +299,36 @@ def summarize_spectrogram(
         else np.full_like(time_med_db, median_floor)
     )
     ridge_prom = time_med_db - local_freq_floor
-    cand = np.flatnonzero((ridge_prom >= 15.0) & (time_med_db >= -130.0))
+    cand = np.flatnonzero((ridge_prom >= 12.0) & (time_med_db >= -130.0))
     ridges: list[dict[str, float]] = []
     if cand.size > 0:
         order = cand[np.argsort(time_med_db[cand])[::-1]]
         suppressed = np.zeros(sub_freqs.size, dtype=bool)
+        valid_sub = np.ones(sub_freqs.size, dtype=bool)
+        df_hz = spec.sample_rate / float(spec.n_fft)
         for idx in order:
             if suppressed[idx]:
                 continue
+            if 0 < idx < sub_freqs.size - 1 and (
+                time_med_db[idx] < time_med_db[idx - 1] or time_med_db[idx] < time_med_db[idx + 1]
+            ):
+                continue
+            _, detrended_prom, q_val = _log_detrended_prominence_and_q(
+                sub_freqs, time_med_db, valid_sub, int(idx), hw=4, df_hz=df_hz
+            )
+            if detrended_prom < 14.0:
+                continue
+            f_hz = float(sub_freqs[idx])
+            if f_hz > 20000.0:
+                max_coherent_q = f_hz / max(3.2 * df_hz, 1e-6)
+                if q_val < min(200.0, max_coherent_q):
+                    continue
             ridges.append(
                 {
-                    "frequency_hz": round(float(sub_freqs[idx]), 2),
+                    "frequency_hz": round(f_hz, 2),
                     "median_dbfs": round(float(time_med_db[idx]), 2),
-                    "prominence_db": round(float(ridge_prom[idx]), 1),
+                    "prominence_db": round(float(detrended_prom), 1),
+                    "q_factor": round(float(q_val), 1),
                 }
             )
             lo = max(0, int(idx) - 6)
@@ -613,3 +638,298 @@ def render_probe_diff_spectrogram_png(
     cbar.set_label("Delta (dB)")
 
     return save_figure_with_signature(fig, output_png, tool_name=tool_name)
+
+
+def _quick_slice_sinad_thd(
+    x_slice: np.ndarray,
+    sample_rate: float,
+    expected_freq_hz: float | None = None,
+    audio_band_hz: tuple[float, float] = (20.0, 20000.0),
+    calibration_offset_db: float = 0.0,
+) -> tuple[float, float, float, float]:
+    """Fast local (freq_hz, level_dbfs, local_thd_db, local_sinad_db) on a short time slice."""
+    n = x_slice.shape[0]
+    if n < 64:
+        return 0.0, -240.0, -240.0, 0.0
+    # Cap slice length to 65536 samples so even DSD256/512 ridge tracking stays < 100 ms total
+    if n > 65536:
+        mid = n // 2
+        x_use = x_slice[mid - 32768 : mid + 32768]
+    else:
+        x_use = x_slice
+
+    win_name = "bh7" if x_use.shape[0] >= 256 else "hann"
+    spec = compute_rfft_spectrum(x_use, sample_rate, window=win_name, remove_dc=True)
+    hw = spec.window.main_lobe_half_width
+    nyquist = sample_rate * 0.5
+    b_lo = max(audio_band_hz[0], spec.df_hz * (hw + 2))
+    b_hi = min(audio_band_hz[1], nyquist * 0.98)
+    in_mask = (spec.freqs >= b_lo) & (spec.freqs <= b_hi)
+    in_idxs = np.flatnonzero(in_mask)
+    if in_idxs.size < 4:
+        return 0.0, -240.0, -240.0, 0.0
+
+    if expected_freq_hz is not None and expected_freq_hz > 0:
+        span = max(expected_freq_hz * 0.12, 35.0)
+        smask = (spec.freqs >= max(b_lo, expected_freq_hz - span)) & (spec.freqs <= min(b_hi, expected_freq_hz + span))
+        s_idxs = np.flatnonzero(smask)
+        fund_bin = int(s_idxs[int(np.argmax(spec.power_rms[s_idxs]))]) if s_idxs.size > 0 else int(in_idxs[int(np.argmax(spec.power_rms[in_idxs]))])
+    else:
+        fund_bin = int(in_idxs[int(np.argmax(spec.power_rms[in_idxs]))])
+
+    fund_hz, _, _ = interpolate_peak(spec.freqs, spec.mag_linear, fund_bin, log_interp=True)
+    fund_pow = integrate_lobe_power(spec.power_rms, fund_bin, hw)
+    level_dbfs = power_to_dbfs_sine(fund_pow) + calibration_offset_db
+
+    n_bins = spec.freqs.shape[0]
+    noise_mask = in_mask.copy()
+    noise_mask[max(0, fund_bin - hw) : min(n_bins, fund_bin + hw + 1)] = False
+
+    harm_pow = 0.0
+    n_harm = 0
+    for h in range(2, 8):
+        fh = fund_hz * h
+        if fh >= b_hi:
+            break
+        hc = int(round(fh / spec.df_hz))
+        lo_h = max(1, hc - 2)
+        hi_h = min(n_bins - 1, hc + 2)
+        if hi_h < lo_h:
+            continue
+        hb = lo_h + int(np.argmax(spec.power_rms[lo_h : hi_h + 1]))
+        harm_pow += integrate_lobe_power(spec.power_rms, hb, hw)
+        n_harm += 1
+        noise_mask[max(0, hb - hw) : min(n_bins, hb + hw + 1)] = False
+
+    total_bins = int(np.count_nonzero(in_mask))
+    unmasked = int(np.count_nonzero(noise_mask))
+    raw_noise = float(np.sum(spec.power_rms[noise_mask])) if unmasked > 0 else 1e-24
+    noise_pow = raw_noise * (float(total_bins) / float(max(unmasked, 1)))
+    if unmasked > 0 and n_harm > 0:
+        harm_net = max(harm_pow - (raw_noise / float(unmasked)) * (2 * hw + 1) * n_harm, 1e-24)
+    else:
+        harm_net = max(harm_pow, 1e-24)
+
+    dist_noise = max(harm_net + noise_pow, 1e-24)
+    local_thd_db = float(10.0 * np.log10(harm_net / max(fund_pow, 1e-24)))
+    local_sinad_db = float(10.0 * np.log10(max(fund_pow, 1e-24) / dist_noise))
+    return round(fund_hz, 2), round(level_dbfs, 2), round(local_thd_db, 2), round(local_sinad_db, 2)
+
+
+def build_time_frequency_matrix(
+    signal: np.ndarray,
+    sample_rate: float,
+    step_ms: float = 100.0,
+    bands_hz: list[tuple[str, float, float]] | None = None,
+    unit: str = "integrated_dbfs",
+    max_time_steps: int = 50,
+    burst_threshold_db: float = 12.0,
+    expected_freq_hz: float | None = None,
+    n_fft: int | None = None,
+    window: str = "bh7",
+    calibration_offset_db: float = 0.0,
+    include_ridge_tracker: bool = True,
+) -> tuple[dict[str, Any], list[Anomaly]]:
+    """Build a compact LLM-friendly 2D Time x Band matrix, fine-grained burst detector, & ridge tracker.
+
+    Guaranteed to obey `MAX_METRIC_SEQUENCE_LEN <= 64` (caps time steps <= 60, bands <= 16) while
+    scanning full-resolution fine STFT frames (~2-6 ms hop) so short 4 ms glitches are never diluted.
+    """
+    arr = ensure_2d(signal)
+    mono = np.mean(arr, axis=1)
+    n_samples = mono.shape[0]
+    sr = float(sample_rate)
+    nyquist = sr * 0.5
+    duration_s = n_samples / sr
+
+    unit_norm = unit.lower().strip()
+    if unit_norm not in ("integrated_dbfs", "psd_dbfs_per_rt_hz"):
+        raise ValueError(f"Unsupported unit '{unit}'. Use 'integrated_dbfs' or 'psd_dbfs_per_rt_hz'.")
+
+    # Choose fine STFT resolution (~3-6 ms hop) so 4 ms bursts are cleanly resolved in temporal_anomalies
+    if n_fft is None:
+        target_win_s = 0.020 if sr <= 96000 else (0.012 if sr <= 384000 else 0.006)
+        raw_nfft = int(round(sr * target_win_s))
+        eff_nfft = 1 << int(np.clip(np.ceil(np.log2(max(raw_nfft, 256))), 8, 14))
+        eff_nfft = min(eff_nfft, max(64, 1 << int(np.floor(np.log2(max(n_samples, 64))))))
+    else:
+        eff_nfft = min(int(n_fft), max(64, 1 << int(np.floor(np.log2(max(n_samples, 64))))))
+    fine_hop = max(1, eff_nfft // 4)
+
+    spec = compute_spectrogram_data(
+        mono,
+        sample_rate=sr,
+        n_fft=eff_nfft,
+        hop_length=fine_hop,
+        window=window,
+        channel_mode="mono_mix",
+        calibration_offset_db=calibration_offset_db,
+    )[0]
+
+    freqs = spec.freqs
+    times = spec.times
+    lin = spec.mag_linear
+    enbw = max(spec.enbw_bins, 1e-9)
+    cal = calibration_offset_db
+
+    # Resolve active frequency bands (max 16 bands)
+    if bands_hz is not None:
+        raw_bands = [(str(name), float(lo), float(hi)) for name, lo, hi in bands_hz][:16]
+    else:
+        raw_bands = list(STANDARD_BANDS_HZ)
+
+    active_bands: list[tuple[str, float, float, np.ndarray]] = []
+    for bname, blo, bhi in raw_bands:
+        if blo >= 384000.0 and nyquist <= 400000.0 and bands_hz is None:
+            continue
+        if blo >= nyquist * 0.98:
+            continue
+        bhi_eff = min(bhi, nyquist)
+        bmask = (freqs >= blo) & (freqs < bhi_eff)
+        if np.any(bmask):
+            active_bands.append((bname, blo, bhi_eff, bmask))
+
+    if not active_bands or times.size == 0:
+        return {
+            "unit": unit_norm,
+            "duration_s": round(duration_s, 4),
+            "step_ms": step_ms,
+            "band_names": [],
+            "time_centers_s": [],
+            "time_band_grid_dbfs": [],
+            "temporal_anomalies": [],
+            "ridge_tracker": [],
+        }, []
+
+    # Fine-resolution per-band power trace (shape: B x N_stft_frames)
+    n_bands = len(active_bands)
+    n_fine = times.size
+    fine_band_db = np.empty((n_bands, n_fine), dtype=np.float64)
+    band_baselines: dict[str, float] = {}
+    temporal_anomalies: list[dict[str, Any]] = []
+    anomalies: list[Anomaly] = []
+
+    dt_fine_s = float(times[1] - times[0]) if n_fine > 1 else (fine_hop / sr)
+
+    for bi, (bname, blo, bhi_eff, bmask) in enumerate(active_bands):
+        b_lin = lin[bmask, :]
+        frame_power = np.sum(0.5 * (b_lin * b_lin), axis=0) / enbw
+        frame_db = 10.0 * np.log10(np.maximum(frame_power, 1e-30)) + cal
+        if unit_norm == "psd_dbfs_per_rt_hz":
+            bw_hz = max(bhi_eff - blo, 1.0)
+            frame_db = frame_db - float(10.0 * np.log10(bw_hz))
+        fine_band_db[bi, :] = frame_db
+
+        med_db = float(np.median(frame_db))
+        mad_db = 1.4826 * float(np.median(np.abs(frame_db - med_db)))
+        band_baselines[bname] = round(med_db, 1)
+
+        # Auto-detect non-stationary temporal bursts (even 4 ms spikes!)
+        # Exclude extreme 1st/last STFT edge frame if windowing edge dips
+        thr_db = med_db + max(float(burst_threshold_db), 6.0 * mad_db)
+        hits = np.flatnonzero((frame_db > thr_db) & (frame_db > -140.0))
+        if hits.size > 0:
+            splits = np.flatnonzero(np.diff(hits) > 2) + 1
+            for grp in np.split(hits, splits):
+                i0 = int(grp[0])
+                i1 = int(grp[-1])
+                pk_db = float(np.max(frame_db[grp]))
+                delta_db = pk_db - med_db
+                t0 = max(0.0, float(times[i0]) - 0.5 * dt_fine_s)
+                t1 = min(duration_s, float(times[i1]) + 0.5 * dt_fine_s)
+                dur_ms = max(dt_fine_s * 1000.0, (t1 - t0) * 1000.0)
+                temporal_anomalies.append(
+                    {
+                        "band": bname,
+                        "t_start_s": round(t0, 4),
+                        "t_end_s": round(t1, 4),
+                        "duration_ms": round(dur_ms, 2),
+                        "baseline_dbfs": round(med_db, 1),
+                        "peak_dbfs": round(pk_db, 1),
+                        "delta_db": round(delta_db, 1),
+                    }
+                )
+
+    temporal_anomalies.sort(key=lambda x: x["delta_db"], reverse=True)
+    temporal_anomalies = temporal_anomalies[:16]
+
+    for ta in temporal_anomalies[:8]:
+        if ta["delta_db"] >= max(18.0, burst_threshold_db) and ta["peak_dbfs"] > -95.0:
+            sev = "critical" if (ta["delta_db"] >= 30.0 and ta["peak_dbfs"] > -70.0) else "warn"
+            anomalies.append(
+                Anomaly(
+                    kind="spectral_burst",
+                    severity=sev,
+                    timestamp_s=ta["t_start_s"],
+                    level_db=ta["peak_dbfs"],
+                    details=(
+                        f"Transient spectral burst in {ta['band']} at {ta['t_start_s']:.3f}–{ta['t_end_s']:.3f}s "
+                        f"({ta['duration_ms']:.1f} ms): {ta['baseline_dbfs']:.1f} -> {ta['peak_dbfs']:.1f} "
+                        f"{unit_norm} (+{ta['delta_db']:.1f} dB)"
+                    ),
+                )
+            )
+
+    # Compact T x B time-band grid (capped at <= 60 rows so LabResponse validator always passes)
+    cap_steps = max(2, min(int(max_time_steps), 60))
+    req_steps = max(1, int(np.ceil(duration_s * 1000.0 / max(float(step_ms), 5.0))))
+    n_steps = min(cap_steps, req_steps)
+    eff_step_s = duration_s / float(n_steps)
+    eff_step_ms = eff_step_s * 1000.0
+
+    time_centers: list[float] = []
+    grid_rows: list[list[float]] = []
+    ridge_tracker: list[dict[str, float]] = []
+
+    for ti in range(n_steps):
+        t_a = ti * eff_step_s
+        t_b = min(duration_s, (ti + 1) * eff_step_s)
+        t_mid = 0.5 * (t_a + t_b)
+        time_centers.append(round(t_mid, 4))
+
+        fmask_t = (times >= t_a) & (times < (t_b + 1e-9 if ti == n_steps - 1 else t_b))
+        if not np.any(fmask_t):
+            nearest = int(np.argmin(np.abs(times - t_mid)))
+            row_vals = [round(float(fine_band_db[bi, nearest]), 1) for bi in range(n_bands)]
+        else:
+            # Take peak across fine frames in each cell so short bursts stay visible in the coarse grid too!
+            row_vals = [round(float(np.max(fine_band_db[bi, fmask_t])), 1) for bi in range(n_bands)]
+        grid_rows.append(row_vals)
+
+        if include_ridge_tracker:
+            s0 = int(round(t_a * sr))
+            s1 = min(n_samples, max(s0 + 64, int(round(t_b * sr))))
+            f_hz, lvl_db, l_thd, l_sinad = _quick_slice_sinad_thd(
+                mono[s0:s1],
+                sample_rate=sr,
+                expected_freq_hz=expected_freq_hz,
+                calibration_offset_db=cal,
+            )
+            ridge_tracker.append(
+                {
+                    "t_s": round(t_mid, 4),
+                    "freq_hz": f_hz,
+                    "level_dbfs": lvl_db,
+                    "local_thd_db": l_thd,
+                    "local_sinad_db": l_sinad,
+                }
+            )
+
+    result = {
+        "unit": unit_norm,
+        "duration_s": round(duration_s, 4),
+        "requested_step_ms": round(float(step_ms), 2),
+        "effective_step_ms": round(eff_step_ms, 2),
+        "fine_stft_dt_ms": round(dt_fine_s * 1000.0, 2),
+        "time_steps": n_steps,
+        "band_count": n_bands,
+        "band_names": [b[0] for b in active_bands],
+        "band_ranges_hz": [[round(b[1], 1), round(b[2], 1)] for b in active_bands],
+        "band_baselines_dbfs": band_baselines,
+        "time_centers_s": time_centers,
+        "time_band_grid_dbfs": grid_rows,
+        "temporal_anomalies": temporal_anomalies,
+        "ridge_tracker": ridge_tracker if include_ridge_tracker else None,
+    }
+    return result, anomalies
+

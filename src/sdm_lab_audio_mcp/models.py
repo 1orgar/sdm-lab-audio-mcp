@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-BackendType = Literal["loopback", "e1da", "coreaudio_tap", "dsp_tap", "multi_probe"]
+BackendType = Literal["loopback", "e1da", "coreaudio_tap", "dsp_tap", "multi_probe", "network_probe"]
 SourceMode = Literal["synthetic", "music_app_live"]
 StatusType = Literal["ok", "warn", "fail", "error"]
 SeverityType = Literal["info", "warn", "critical"]
@@ -21,6 +21,8 @@ ProbeSourceType = Literal[
     "dsp_tap_pipe",
     "dsp_tap_shm",
     "dsp_tap_file",
+    "http_stream",
+    "sdm_ctl_remote",
 ]
 
 ProbeStage = Literal[

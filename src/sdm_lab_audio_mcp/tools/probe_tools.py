@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from sdm_lab_audio_mcp.audio.capture import LabState, load_audio_file, save_artifacts
 from sdm_lab_audio_mcp.audio.devices import list_audio_devices as _list_portaudio_devices
+from sdm_lab_audio_mcp.audio.dsd import is_1bit_bipolar_dsd
 from sdm_lab_audio_mcp.audio.macos_tap import discover_coreaudio_targets
-from sdm_lab_audio_mcp.audio.probes import MultiProbeSession
+from sdm_lab_audio_mcp.audio.probes import MultiProbeSession, generate_sdmp_header_template
 from sdm_lab_audio_mcp.dsp.glitches import detect_digital_clipping
 from sdm_lab_audio_mcp.dsp.probe_compare import compare_probe_captures
 from sdm_lab_audio_mcp.dsp.spectrogram import (
@@ -61,6 +63,8 @@ def _backend_for_source_type(source_type: ProbeSourceType) -> Any:
         return "coreaudio_tap"
     if source_type in ("dsp_tap_pipe", "dsp_tap_shm", "dsp_tap_file"):
         return "dsp_tap"
+    if source_type in ("http_stream", "sdm_ctl_remote"):
+        return "network_probe"
     return "loopback"
 
 
@@ -107,6 +111,8 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
                 "dsp_tap_pipe",
                 "dsp_tap_shm",
                 "dsp_tap_file",
+                "http_stream",
+                "sdm_ctl_remote",
             ],
         }
         return LabResponse(
@@ -157,11 +163,11 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
                 "coreaudio_device_tap requires 'device' (CoreAudio UID or device name substring).",
                 hint="Call discover_probe_targets() to inspect tappable_output_devices.",
             )
-        if source_type in ("dsp_tap_pipe", "dsp_tap_shm", "dsp_tap_file") and not endpoint:
+        if source_type in ("dsp_tap_pipe", "dsp_tap_shm", "dsp_tap_file", "http_stream", "sdm_ctl_remote") and not endpoint:
             return _probe_error(
                 state,
                 "MISSING_ENDPOINT",
-                f"{source_type} requires 'endpoint' (file path, FIFO, unix://, udp://host:port, or shm:///name).",
+                f"{source_type} requires 'endpoint' (file path, FIFO, unix://, udp://host:port, shm:///name, or http://...).",
             )
         if source_type == "dsp_tap_pipe" and sample_rate is None:
             return _probe_error(
@@ -326,6 +332,7 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
         summaries: list[ProbeCaptureSummary] = []
         anomalies: list[Anomaly] = []
         chain_specs: list[tuple[str, str, Any]] = []
+        remote_alsa_status: dict[str, Any] = {}
         primary_sr = state.active_profile.sample_rate
         first_wav: str | None = None
 
@@ -362,11 +369,17 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
             if first_wav is None:
                 primary_sr = sr
 
+            is_1bit = enc in ("dop", "dsf", "dff", "dsd_u32", "dsd_u32_be", "dsd_u32_le") or is_1bit_bipolar_dsd(
+                audio, sr
+            )
             rms = float(np.sqrt(np.mean(audio * audio)))
             peak = float(np.max(np.abs(audio)))
-            tp_dbtp, isp_overs = compute_true_peak_dbtp(audio, oversample=4)
-            # P0 #2: only flag hard clipping (>=3 consecutive full-scale samples or >1.0001 float overshoot)
-            clipped, clip_events = detect_digital_clipping(audio)
+            if is_1bit:
+                tp_dbtp, isp_overs = 0.0, 0
+                clipped, clip_events = 0, 0
+            else:
+                tp_dbtp, isp_overs = compute_true_peak_dbtp(audio, oversample=4)
+                clipped, clip_events = detect_digital_clipping(audio)
             rms_db = round(linear_to_db(rms) + pr.calibration_offset_db, 2)
             peak_db = round(linear_to_db(peak) + pr.calibration_offset_db, 2)
 
@@ -394,6 +407,40 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
                         level_db=round(tp_dbtp, 2),
                         probe_id=pid,
                         details=f"Inter-sample True Peak on '{pid}': {tp_dbtp:+.2f} dBTP ({isp_overs} overs)",
+                    )
+                )
+
+            cap_meta = entry.get("meta") or {}
+            if cap_meta.get("alsa_hw_params"):
+                remote_alsa_status[pid] = {
+                    "alsa_hw_params": cap_meta["alsa_hw_params"],
+                    "alsa_rate_mismatch": bool(cap_meta.get("alsa_rate_mismatch")),
+                    "status_only": bool(cap_meta.get("status_only", False)),
+                }
+            if cap_meta.get("alsa_rate_mismatch"):
+                p_status = "fail"
+                alsa_hw = cap_meta.get("alsa_hw_params") or {}
+                anomalies.append(
+                    Anomaly(
+                        kind="remote_alsa_rate_mismatch",
+                        severity="critical",
+                        probe_id=pid,
+                        details=(
+                            f"Remote sdm-ctl ALSA rate ({alsa_hw.get('rate')} Hz) does not match "
+                            f"captured stream rate ({sr} Hz, encoding={enc})"
+                        ),
+                    )
+                )
+            alsa_hw = cap_meta.get("alsa_hw_params") or {}
+            if isinstance(alsa_hw.get("xruns"), int) and alsa_hw["xruns"] > 0:
+                if p_status == "ok":
+                    p_status = "warn"
+                anomalies.append(
+                    Anomaly(
+                        kind="remote_alsa_xrun",
+                        severity="warn",
+                        probe_id=pid,
+                        details=f"Remote sdm-ctl reported {alsa_hw['xruns']} ALSA xrun(s)",
                     )
                 )
 
@@ -510,6 +557,7 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
                 "succeeded_count": succeeded,
                 "failed_count": len(summaries) - succeeded,
                 "chain_spectrogram_png": chain_png_str,
+                "remote_alsa_status": remote_alsa_status if remote_alsa_status else None,
                 "probes": [s.model_dump() for s in summaries],
             },
             anomalies=anomalies,
@@ -798,4 +846,33 @@ def register_probe_tools(mcp: Any, state: LabState) -> None:
             anomalies=anoms,
             artifact_path=diff_png_str or path_b,
             artifacts=ArtifactBundle(wav_path=path_b, png_path=diff_png_str),
+        )
+
+    @mcp.tool()
+    def export_sdmp_header_template(
+        language: str = "c",
+        output_path: str | None = None,
+    ) -> LabResponse:
+        """Export a compile-ready 64-byte SDMP v1 lock-free POSIX SHM probe writer template ('c', 'swift', or 'rust') for embedding inside DSP engines."""
+        p = state.active_profile
+        try:
+            tpl = generate_sdmp_header_template(language=language)
+            written_path: str | None = None
+            if output_path is not None:
+                out_p = Path(output_path).expanduser().resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(tpl["template_code"], encoding="utf-8")
+                written_path = str(out_p)
+        except Exception as exc:
+            return _probe_error(state, "EXPORT_SDMP_TEMPLATE_FAILED", str(exc))
+
+        return LabResponse(
+            status="ok",
+            profile=p.name,
+            backend="dsp_tap",
+            sample_rate=p.sample_rate,
+            source_mode=p.source_mode,
+            metrics={**tpl, "written_path": written_path},
+            anomalies=[],
+            artifact_path=written_path,
         )

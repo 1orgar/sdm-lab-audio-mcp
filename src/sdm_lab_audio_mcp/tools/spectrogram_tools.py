@@ -19,6 +19,7 @@ from sdm_lab_audio_mcp.dsp.plots import (
 )
 from sdm_lab_audio_mcp.dsp.probe_compare import align_pair_by_lag, estimate_latency_and_polarity
 from sdm_lab_audio_mcp.dsp.spectrogram import (
+    build_time_frequency_matrix,
     compute_spectrogram_data,
     render_multi_probe_spectrogram_png,
     render_spectrogram_png,
@@ -143,8 +144,10 @@ def register_spectrogram_tools(mcp: Any, state: LabState) -> None:
         channel_mode: str = "mono_mix",
         annotate_glitches: bool = True,
         save_npz: bool = False,
+        include_time_grid: bool = False,
+        time_grid_step_ms: float = 100.0,
     ) -> LabResponse:
-        """Capture or load audio (with optional [start_s, end_s] time slice) and render a calibrated spectrogram PNG + NFFT-invariant band stats."""
+        """Capture or load audio (with optional [start_s, end_s] time slice) and render a calibrated spectrogram PNG + NFFT-invariant band stats (+ optional 2D time-band grid)."""
         p = state.active_profile
         try:
             samples, sr, source_wav, label, backend_label, cal_offset = _resolve_single_source(
@@ -227,6 +230,18 @@ def register_spectrogram_tools(mcp: Any, state: LabState) -> None:
                 "spectrogram_png_path": str(png_path),
                 "per_channel": summaries if len(summaries) > 1 else None,
             }
+            if include_time_grid:
+                tf_grid, tf_anoms = build_time_frequency_matrix(
+                    samples,
+                    sample_rate=sr,
+                    step_ms=time_grid_step_ms,
+                    window=window,
+                    calibration_offset_db=cal_offset,
+                )
+                metrics["time_frequency_matrix"] = tf_grid
+                for a in tf_anoms:
+                    a.probe_id = probe_id
+                    anomalies.append(a)
             json_path = state.artifact_dir / f"spectrogram_{safe_name}_{stamp}.json"
             json_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
@@ -677,4 +692,77 @@ def register_spectrogram_tools(mcp: Any, state: LabState) -> None:
             anomalies=[],
             artifact_path=str(png_path),
             artifacts=ArtifactBundle(wav_path=source_wav, png_path=str(png_path)),
+        )
+
+    @mcp.tool()
+    def query_time_frequency_matrix(
+        probe_id: str | None = None,
+        wav_path: str | None = None,
+        duration_s: float = 2.0,
+        capture_fresh: bool = False,
+        start_s: float | None = None,
+        end_s: float | None = None,
+        step_ms: float = 100.0,
+        bands_hz: list[list[Any]] | None = None,
+        unit: str = "integrated_dbfs",
+        max_time_steps: int = 50,
+        burst_threshold_db: float = 12.0,
+        expected_freq_hz: float | None = None,
+        n_fft: int | None = None,
+        window: str = "bh7",
+        include_ridge_tracker: bool = True,
+    ) -> LabResponse:
+        """Query a compact LLM-friendly 2D Time x Frequency matrix (~2 KB JSON), fine-STFT transient burst detector, & local SINAD/THD ridge tracker."""
+        p = state.active_profile
+        try:
+            samples, sr, source_wav, _, backend_label, cal_offset = _resolve_single_source(
+                state, probe_id, wav_path, duration_s, capture_fresh, prefix="tfmat"
+            )
+            samples = slice_audio_window(samples, sr, start_s=start_s, end_s=end_s)
+            parsed_bands: list[tuple[str, float, float]] | None = None
+            if bands_hz is not None:
+                parsed_bands = []
+                for idx, entry in enumerate(bands_hz):
+                    if len(entry) == 3:
+                        parsed_bands.append((str(entry[0]), float(entry[1]), float(entry[2])))
+                    elif len(entry) == 2:
+                        lo_b, hi_b = float(entry[0]), float(entry[1])
+                        parsed_bands.append((f"band_{idx}_{int(lo_b)}_{int(hi_b)}Hz", lo_b, hi_b))
+                    else:
+                        raise ValueError(f"Each bands_hz entry must be [name, lo_hz, hi_hz] or [lo_hz, hi_hz], got {entry}")
+
+            tf_res, anoms = build_time_frequency_matrix(
+                samples,
+                sample_rate=sr,
+                step_ms=step_ms,
+                bands_hz=parsed_bands,
+                unit=unit,
+                max_time_steps=max_time_steps,
+                burst_threshold_db=burst_threshold_db,
+                expected_freq_hz=expected_freq_hz,
+                n_fft=n_fft,
+                window=window,
+                calibration_offset_db=cal_offset,
+                include_ridge_tracker=include_ridge_tracker,
+            )
+            for a in anoms:
+                a.probe_id = probe_id
+        except Exception as exc:
+            return _spec_error(state, code="TF_MATRIX_FAILED", message=str(exc))
+
+        status: Any = (
+            "fail"
+            if any(a.severity == "critical" for a in anoms)
+            else ("warn" if any(a.severity == "warn" for a in anoms) else "ok")
+        )
+        return LabResponse(
+            status=status,
+            profile=probe_id or p.name,
+            backend=backend_label,
+            sample_rate=sr,
+            source_mode=p.source_mode,
+            metrics=tf_res,
+            anomalies=anoms,
+            artifact_path=source_wav,
+            artifacts=ArtifactBundle(wav_path=source_wav),
         )

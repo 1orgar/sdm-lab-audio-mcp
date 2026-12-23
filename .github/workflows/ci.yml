@@ -43,7 +43,7 @@ jobs:
       - name: Run offline DSP verification example
         run: uv run python examples/03_dsp_verification_suite.py
 
-      - name: Verify MCP stdio handshake (29 tools)
+      - name: Verify MCP stdio handshake (37 tools)
         run: |
           .venv/bin/python -c "
           import json, subprocess
@@ -56,7 +56,7 @@ jobs:
           p.stdin.flush()
           tools = [t['name'] for t in json.loads(p.stdout.readline())['result']['tools']]
           print(f'Verified {len(tools)} MCP tools')
-          assert len(tools) == 29
+          assert len(tools) == 37
           p.terminate(); p.wait(timeout=5)
           "
 

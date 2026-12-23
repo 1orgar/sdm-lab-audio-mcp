@@ -134,9 +134,18 @@ def test_mcp_server_registers_all_spec_tools_and_runs_offline_wav(tmp_path: Path
         "render_thd_plot",
         "render_3d_spectrogram",
         "render_analysis_dashboard",
+        "query_time_frequency_matrix",
+        "analyze_live_transitions",
+        "generate_reference_stimulus",
+        "audit_pcm_bit_activity",
+        "measure_dynamics_lufs_isp",
+        "measure_oversampler_filter",
+        "run_batch_dsp_suite",
+        "export_sdmp_header_template",
     }
     registered = set(mcp._tool_manager._tools.keys())
-    assert expected_tools.issubset(registered)
+    assert expected_tools == registered
+    assert len(registered) == 37
 
     # Generate offline WAV fixtures and invoke tools through registered handlers
     sr = 96000

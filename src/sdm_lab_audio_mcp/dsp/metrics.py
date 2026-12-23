@@ -10,8 +10,9 @@ from typing import Any
 
 import numpy as np
 
+from sdm_lab_audio_mcp.audio.dsd import compute_dsd_stability_metrics, is_1bit_bipolar_dsd
 from sdm_lab_audio_mcp.dsp.glitches import detect_digital_clipping
-from sdm_lab_audio_mcp.dsp.spurs import detect_spurs_channel
+from sdm_lab_audio_mcp.dsp.spurs import detect_spurs_welch_channel
 from sdm_lab_audio_mcp.dsp.windowing import (
     SpectrumResult,
     compute_rfft_spectrum,
@@ -49,6 +50,7 @@ def _measure_sine_single_channel(
     max_harmonics: int = 10,
     window: str = "bh7",
     calibration_offset_db: float = 0.0,
+    skip_pcm_clip_check: bool = False,
 ) -> tuple[dict[str, Any], list[Anomaly]]:
     sig = np.asarray(x, dtype=np.float64)
     dc_linear = float(np.mean(sig))
@@ -166,33 +168,36 @@ def _measure_sine_single_channel(
             oob_peak_hz = round(p_hz, 2)
             oob_peak_dbfs = round(power_to_dbfs_sine(p_pow) + calibration_offset_db, 2)
 
-    # Detect non-harmonic spurs
-    spurs = detect_spurs_channel(
-        spec,
+    # Detect non-harmonic spurs using Welch-averaged log2(f) NTF-detrended PSD + Q-factor check
+    spurs = detect_spurs_welch_channel(
+        sig,
+        sample_rate=sample_rate,
         channel=channel,
         fundamental_hz=fund_hz,
         max_harmonics=max_harmonics,
         band_hz=(band_lo, min(nyquist * 0.98, oob_band_hz[1] if oob_band_hz else band_hi)),
-        prominence_db=14.0,
+        prominence_db=12.0,
         min_level_dbfs=-135.0,
         top_n=8,
+        window=window,
     )
 
     anomalies: list[Anomaly] = []
-    clipped_n, _ = detect_digital_clipping(sig)
-    if clipped_n > 0:
-        anomalies.append(
-            Anomaly(
-                kind="clip",
-                severity="critical",
-                level_db=round(peak_dbfs, 2),
-                channel=channel,
-                details=(
-                    f"Hard digital clipping detected on ch{channel} "
-                    f"({clipped_n} samples, peak={peak_dbfs:.2f} dBFS)"
-                ),
+    if not skip_pcm_clip_check:
+        clipped_n, _ = detect_digital_clipping(sig)
+        if clipped_n > 0:
+            anomalies.append(
+                Anomaly(
+                    kind="clip",
+                    severity="critical",
+                    level_db=round(peak_dbfs, 2),
+                    channel=channel,
+                    details=(
+                        f"Hard digital clipping detected on ch{channel} "
+                        f"({clipped_n} samples, peak={peak_dbfs:.2f} dBFS)"
+                    ),
+                )
             )
-        )
     if abs(dc_linear) > 0.01:
         anomalies.append(
             Anomaly(
@@ -203,7 +208,7 @@ def _measure_sine_single_channel(
                 details=f"Elevated DC offset on ch{channel}: {dc_linear:+.5f} ({dc_dbfs:.1f} dBFS)",
             )
         )
-    if oob_noise_dbfs is not None and oob_noise_dbfs > -35.0:
+    if not skip_pcm_clip_check and oob_noise_dbfs is not None and oob_noise_dbfs > -35.0:
         anomalies.append(
             Anomaly(
                 kind="high_oob_noise",
@@ -228,7 +233,7 @@ def _measure_sine_single_channel(
                 channel=channel,
                 details=(
                     f"{sp.kind} at {sp.frequency_hz:.2f} Hz on ch{channel}: "
-                    f"{sp.level_dbfs:.2f} dBFS (+{sp.prominence_db:.1f} dB)"
+                    f"{sp.level_dbfs:.2f} dBFS (+{sp.prominence_db:.1f} dB over NTF, Q={sp.q_factor:.0f})"
                 ),
             )
         )
@@ -267,9 +272,11 @@ def measure_sine_metrics(
     max_harmonics: int = 10,
     window: str = "bh7",
     calibration_offset_db: float = 0.0,
+    skip_pcm_clip_check: bool = False,
 ) -> dict[str, Any]:
     """Measure THD, THD+N, SNR, SINAD, ENOB, harmonics, and OOB noise across channels."""
     arr = ensure_2d(signal)
+    auto_1bit = skip_pcm_clip_check or is_1bit_bipolar_dsd(arr, sample_rate)
     per_channel: list[dict[str, Any]] = []
     all_anomalies: list[Anomaly] = []
 
@@ -284,6 +291,7 @@ def measure_sine_metrics(
             max_harmonics=max_harmonics,
             window=window,
             calibration_offset_db=calibration_offset_db,
+            skip_pcm_clip_check=auto_1bit,
         )
         per_channel.append(ch_metrics)
         all_anomalies.extend(ch_anoms)
@@ -323,17 +331,23 @@ def measure_modulator_metrics(
     oob_bands_hz: list[tuple[float, float]] | None = None,
     window: str = "bh7",
     calibration_offset_db: float = 0.0,
+    detected_encoding: str = "pcm",
 ) -> dict[str, Any]:
-    """Analyze Sigma-Delta Modulator (SDM) performance: in-band SINAD + ultrasonic shaping + idle tones."""
+    """Analyze Sigma-Delta Modulator (SDM) performance: in-band SINAD + ultrasonic shaping + DSD stability + idle tones."""
     arr = ensure_2d(signal)
     nyquist = sample_rate * 0.5
+    is_1bit_dsd = (
+        detected_encoding in ("dop", "dsf", "dff", "dsd_u32", "dsd_u32_be", "dsd_u32_le")
+        or is_1bit_bipolar_dsd(arr, sample_rate)
+    )
     if oob_bands_hz is None:
-        default_edges = [20000.0, 40000.0, 80000.0, 160000.0]
+        default_edges = [20000.0, 40000.0, 80000.0, 160000.0, 384000.0, 1500000.0]
         oob_bands_hz = []
         for lo, hi in zip(default_edges[:-1], default_edges[1:], strict=True):
             if lo < nyquist * 0.95:
                 oob_bands_hz.append((lo, min(hi, nyquist * 0.98)))
 
+    # Inside measure_modulator, disable raw PCM clipping check on 1-bit {-1, +1} DSD bitstreams
     sine_res = measure_sine_metrics(
         arr,
         sample_rate=sample_rate,
@@ -342,10 +356,69 @@ def measure_modulator_metrics(
         oob_band_hz=(oob_bands_hz[0][0], oob_bands_hz[-1][1]) if oob_bands_hz else None,
         window=window,
         calibration_offset_db=calibration_offset_db,
+        skip_pcm_clip_check=True,
     )
     anomalies: list[Anomaly] = list(sine_res["anomalies"])
 
-    # Compute multi-band out-of-band noise density & shaping slope on channel 0 (and worst across ch)
+    # Genuine 1-bit Sigma-Delta modulator stability evaluation
+    dsd_stability: dict[str, Any] | None = None
+    if is_1bit_dsd:
+        dsd_stability = compute_dsd_stability_metrics(arr, int(round(sample_rate)), demod_cutoff_hz=30000.0)
+        max_run = int(dsd_stability["max_identical_bit_run"])
+        if max_run >= 32:
+            anomalies.append(
+                Anomaly(
+                    kind="modulator_rail_latch",
+                    severity="critical",
+                    details=(
+                        f"1-bit SDM rail latch detected: max_identical_bit_run={max_run} (>= 32). "
+                        "Modulator instability / saturation."
+                    ),
+                )
+            )
+        elif max_run >= 20:
+            anomalies.append(
+                Anomaly(
+                    kind="modulator_long_run",
+                    severity="warn",
+                    details=f"Elevated 1-bit identical run length: max_identical_bit_run={max_run} (norm <= 14)",
+                )
+            )
+        if dsd_stability["max_modulation_index_64"] > 0.92:
+            anomalies.append(
+                Anomaly(
+                    kind="modulator_overload",
+                    severity="critical" if dsd_stability["max_modulation_index_64"] > 0.97 else "warn",
+                    details=(
+                        f"High 64-tap modulation index: {dsd_stability['max_modulation_index_64']:.3f}"
+                    ),
+                )
+            )
+        if dsd_stability["transition_density_min"] < 0.05 or dsd_stability["transition_density_max"] > 0.98:
+            anomalies.append(
+                Anomaly(
+                    kind="modulator_entropy_collapse",
+                    severity="warn",
+                    details=(
+                        f"Abnormal 1-bit transition density: min={dsd_stability['transition_density_min']:.3f}, "
+                        f"max={dsd_stability['transition_density_max']:.3f}"
+                    ),
+                )
+            )
+        if dsd_stability["demodulated_true_peak_dbtp"] > 0.5:
+            anomalies.append(
+                Anomaly(
+                    kind="clip",
+                    severity="critical",
+                    level_db=dsd_stability["demodulated_true_peak_dbtp"],
+                    details=(
+                        f"Demodulated audio-band True Peak exceeds +0.5 dBTP: "
+                        f"{dsd_stability['demodulated_true_peak_dbtp']:+.2f} dBTP"
+                    ),
+                )
+            )
+
+    # Compute multi-band out-of-band noise density & shaping slope
     band_profiles: list[dict[str, Any]] = []
     shaping_slopes: list[float] = []
 
@@ -372,8 +445,10 @@ def measure_modulator_metrics(
                     "psd_dbfs_per_hz": round(psd_db_per_hz, 2),
                 }
             )
-            band_centers_log2.append(float(np.log2(np.sqrt(lo * hi))))
-            band_psd_db.append(psd_db_per_hz)
+            # Fit shaping slope across the ultrasonic NTF ramp (up to 160 kHz where shaping climbs)
+            if hi <= 200000.0:
+                band_centers_log2.append(float(np.log2(np.sqrt(lo * hi))))
+                band_psd_db.append(psd_db_per_hz)
 
         slope_db_per_oct: float | None = None
         if len(band_centers_log2) >= 2:
@@ -381,10 +456,11 @@ def measure_modulator_metrics(
             slope_db_per_oct = round(float(coeffs[0]), 2)
             shaping_slopes.append(slope_db_per_oct)
 
-        # Idle-tone & HF-needle scan across full band
+        # Idle-tone & HF-needle scan using Welch-averaged log-f NTF-detrended detector
         fund_hz = sine_res["metrics"]["per_channel"][ch]["fundamental_hz"]
-        hf_spurs = detect_spurs_channel(
-            spec,
+        hf_spurs = detect_spurs_welch_channel(
+            arr[:, ch],
+            sample_rate=sample_rate,
             channel=ch,
             fundamental_hz=fund_hz,
             max_harmonics=10,
@@ -392,6 +468,7 @@ def measure_modulator_metrics(
             prominence_db=12.0,
             min_level_dbfs=-130.0,
             top_n=10,
+            window=window,
         )
         band_profiles.append(
             {
@@ -407,9 +484,12 @@ def measure_modulator_metrics(
     metrics = dict(sine_res["metrics"])
     metrics["modulator"] = {
         "nyquist_hz": round(nyquist, 1),
+        "is_1bit_dsd": is_1bit_dsd,
+        "detected_encoding": detected_encoding if not is_1bit_dsd or detected_encoding != "pcm" else "dsd_1bit",
         "noise_shaping_slope_db_per_oct": (
             round(float(np.mean(shaping_slopes)), 2) if shaping_slopes else None
         ),
+        "dsd_stability": dsd_stability,
         "per_channel_oob": band_profiles,
     }
     return {"metrics": metrics, "anomalies": anomalies}

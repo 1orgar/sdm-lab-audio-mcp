@@ -38,7 +38,7 @@ uv sync --python 3.12 --extra dev
 Each tagged release (`v*`) publishes a self-contained Python wheel (`.whl`, bundling `macos_coreaudio_tap.swift` and `profiles.example.json`), source tarball (`.tar.gz`), a prebuilt `macos-arm64` CoreAudio tap helper (`*-macos-arm64-tap-helper.tar.gz`), and `SHA256SUMS.txt` on the [Releases page](https://github.com/1orgar/sdm-lab-audio-mcp/releases):
 
 ```bash
-uv pip install https://github.com/1orgar/sdm-lab-audio-mcp/releases/latest/download/sdm_lab_audio_mcp-0.3.1-py3-none-any.whl
+uv pip install https://github.com/1orgar/sdm-lab-audio-mcp/releases/latest/download/sdm_lab_audio_mcp-0.4.0-py3-none-any.whl
 # Optional: point to the prebuilt tap helper binary (otherwise compiled on first use into ~/.cache/sdm-lab-audio-mcp/)
 export SDM_LAB_TAP_HELPER_BIN=/path/to/macos_coreaudio_tap
 ```
@@ -111,6 +111,12 @@ Attach from MCP with:
   "endpoint": "shm:///sdm_probe_upols"
 }
 ```
+You can also generate complete, compile-ready C, Swift, or Rust writer headers directly from MCP via `export_sdmp_header_template(language="c"|"swift"|"rust", output_path=...)`.
+
+### E. Networked Stream & Remote ALSA Renderer Probes (`http_stream`, `sdm_ctl_remote`)
+To verify Mac-to-Linux Ethernet audio pipelines (`SDM-Link` / `UPnP` / `sdm-ctl`):
+- **`http_stream`:** Point `endpoint` to any HTTP audio stream (`http://<host>:<port>/stream.wav`, `.flac`, `.dsf`, `.dff`, or raw PCM/DoP).
+- **`sdm_ctl_remote`:** Point `endpoint` to `http://<streamer_ip>` (queries `GET /api/v1/status` for ALSA `hw_params` — `rate`, `format`, `access`, `xruns`, `dop_active` — plus optional `/api/v1/capture` ring audio, automatically flagging ALSA sample-rate mismatches and xruns).
 
 ---
 
@@ -135,7 +141,7 @@ Create `~/.gemini/config/plugins/sdm-lab-audio/` with `plugin.json` and `mcp_con
   }
 }
 ```
-Restart Antigravity so the plugin and all 29 tools are registered.
+Restart Antigravity so the plugin and all 37 tools are registered.
 
 ### Option B: Claude Desktop / Generic MCP Stdio Client
 Add the same `mcpServers.sdm-lab-audio` entry into `~/Library/Application Support/Claude/claude_desktop_config.json` (or your client's `mcp_config.json`) using the absolute path to `.venv/bin/sdm-lab-audio-mcp` (recommended over bare `uv` because macOS GUI apps often do not inherit `~/.zshrc` `PATH`).
@@ -160,4 +166,4 @@ p.terminate(); p.wait(timeout=5)
 "
 ```
 
-Expected output: `TOOLS (29)` listing all device, capture, probe, spectrogram, plot, and DSP analysis tools.
+Expected output: `TOOLS (37)` listing all device, capture, probe, spectrogram, time-frequency matrix, stimulus, dynamics, bit-audit, filter passport, batch suite, plot, and DSP analysis tools.

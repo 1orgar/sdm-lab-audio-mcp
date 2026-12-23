@@ -12,10 +12,12 @@ except ImportError:  # mcp 1.x compatibility
 
 from sdm_lab_audio_mcp.audio.capture import LabState
 from sdm_lab_audio_mcp.tools.analysis_tools import register_analysis_tools
+from sdm_lab_audio_mcp.tools.batch_tools import register_batch_tools
 from sdm_lab_audio_mcp.tools.capture_tools import register_capture_tools
 from sdm_lab_audio_mcp.tools.device_tools import register_device_tools
 from sdm_lab_audio_mcp.tools.probe_tools import register_probe_tools
 from sdm_lab_audio_mcp.tools.spectrogram_tools import register_spectrogram_tools
+from sdm_lab_audio_mcp.tools.stimulus_tools import register_stimulus_tools
 
 
 def create_server(
@@ -46,6 +48,8 @@ def create_server(
     register_analysis_tools(mcp, state)
     register_probe_tools(mcp, state)
     register_spectrogram_tools(mcp, state)
+    register_stimulus_tools(mcp, state)
+    register_batch_tools(mcp, state)
     return mcp, state
 
 

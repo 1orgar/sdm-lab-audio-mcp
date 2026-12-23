@@ -20,7 +20,13 @@ from sdm_lab_audio_mcp.audio.devices import (
     check_format_support,
     resolve_device_id,
 )
-from sdm_lab_audio_mcp.audio.dsd import detect_and_unpack_dop_int32, read_dff, read_dsf
+from sdm_lab_audio_mcp.audio.dsd import (
+    audit_dop_int32_container,
+    detect_and_unpack_dop_int32,
+    read_dff,
+    read_dsf,
+    unpack_dop_int32_forced,
+)
 from sdm_lab_audio_mcp.audio.probes import ProbeRegistry
 from sdm_lab_audio_mcp.dsp.windowing import ensure_2d
 from sdm_lab_audio_mcp.models import (
@@ -111,6 +117,36 @@ def load_audio_file_with_meta(path: str | Path) -> tuple[np.ndarray, int, str]:
 
     data, sr = sf.read(str(p), dtype="float64", always_2d=True)
     return ensure_2d(data), int(sr), "pcm"
+
+
+def load_audio_for_glitch_audit(
+    path: str | Path,
+) -> tuple[np.ndarray, int, str, np.ndarray | None, int | None]:
+    """Load audio for glitch/DoP auditing -> (samples, sr, encoding, dop_raw_int32, dop_pcm_sr).
+
+    Preserves raw int32 frames for PCM_24/PCM_32 DoP containers even when >0.5% markers are corrupted
+    so `detect_glitches` can report exact marker/zero-word corruptions alongside demodulated clicks.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Audio artifact not found: {p}")
+    ext = p.suffix.lower()
+    if ext in (".wav", ".flac", ".aiff", ".aif"):
+        info = sf.info(str(p))
+        if info.subtype in ("PCM_24", "PCM_32"):
+            raw_i32, sr_pcm = sf.read(str(p), dtype="int32", always_2d=True)
+            audit = audit_dop_int32_container(raw_i32, int(sr_pcm), min_dop_ratio=0.80)
+            if audit.get("is_dop"):
+                samples, eff_sr = unpack_dop_int32_forced(
+                    raw_i32,
+                    int(sr_pcm),
+                    left_justified=bool(audit.get("left_justified", True)),
+                )
+                return ensure_2d(samples), eff_sr, "dop", raw_i32, int(sr_pcm)
+            return ensure_2d(raw_i32.astype(np.float64) / float(2**31)), int(sr_pcm), "pcm", None, None
+
+    data, sr, enc = load_audio_file_with_meta(p)
+    return data, sr, enc, None, None
 
 
 def load_audio_file(path: str | Path) -> tuple[np.ndarray, int]:
