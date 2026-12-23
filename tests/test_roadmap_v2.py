@@ -642,3 +642,58 @@ def test_p31_network_probes_http_stream_sdm_ctl_and_sdmp_template(tmp_path: Path
         assert r_tpl.metrics["magic_hex"] == "0x53444D50"
         assert out_file.exists()
         assert "0x5344" in out_file.read_text(encoding="utf-8")
+
+
+def test_p22_drc_attack_release_and_p23_bandlimited_noise_filter(tmp_path: Path) -> None:
+    """Verify DRC attack/release measurement on dynamic_program_step and bandlimited_noise filter mode."""
+    mcp, _ = create_server(artifact_dir=tmp_path)
+    tools = {k: v.fn for k, v in mcp._tool_manager._tools.items()}
+
+    # 1. Dynamic program step (-45 -> -10 -> -45 -> -70 dBFS) through synthetic DRC with known attack/release
+    sr = 48000
+    r_step = tools["generate_reference_stimulus"](
+        preset="dynamic_program_step", sample_rate=sr, duration_s=4.0, bit_format="float32"
+    )
+    in_wav = r_step.metrics["wav_path"]
+    x_in, _ = sf.read(in_wav, dtype="float64", always_2d=True)
+
+    # Simple envelope-follower downward compressor (threshold -25 dBFS, ratio 4:1, tau_att=20ms, tau_rel=100ms)
+    mono_sq = np.mean(x_in * x_in, axis=1)
+    env_lin = np.empty_like(mono_sq)
+    a_att = float(np.exp(-1.0 / (0.020 * sr)))
+    a_rel = float(np.exp(-1.0 / (0.100 * sr)))
+    cur = 1e-6
+    for i in range(mono_sq.size):
+        v = float(np.sqrt(mono_sq[i]))
+        cur = a_att * cur + (1.0 - a_att) * v if v > cur else a_rel * cur + (1.0 - a_rel) * v
+        env_lin[i] = cur
+    env_db = 20.0 * np.log10(np.maximum(env_lin, 1e-12))
+    gr_db = np.where(env_db > -25.0, -0.75 * (env_db - (-25.0)), 0.0)
+    x_out = x_in * (10.0 ** (gr_db / 20.0))[:, np.newaxis]
+    out_wav = tmp_path / "drc_out.wav"
+    sf.write(str(out_wav), x_out.astype(np.float32), sr, subtype="FLOAT")
+
+    r_drc = tools["measure_dynamics_lufs_isp"](wav_path=str(out_wav), input_wav_path=in_wav)
+    comp = r_drc.metrics["processor_comparison"]
+    assert comp["gain_delta_min_db"] < -6.0
+    assert comp["attack_ms"] is not None and 5.0 <= comp["attack_ms"] <= 150.0
+    assert comp["release_ms"] is not None and 20.0 <= comp["release_ms"] <= 600.0
+
+    # 2. Bandlimited white noise upsampled 4x (48k -> 192k) measured via mode="bandlimited_noise"
+    r_bn = tools["generate_reference_stimulus"](
+        preset="bandlimited_white_noise", sample_rate=sr, duration_s=1.0, bit_format="float64"
+    )
+    bn_in, _ = sf.read(r_bn.metrics["wav_path"], dtype="float64", always_2d=True)
+    os_taps = firwin(513, cutoff=22000.0, fs=192000.0, window=("kaiser", 12.0))
+    bn_192 = resample_poly(bn_in, 4, 1, axis=0, window=os_taps)
+    bn_192_wav = tmp_path / "bn_192k.wav"
+    sf.write(str(bn_192_wav), bn_192, 192000, subtype="DOUBLE")
+
+    r_flt = tools["measure_oversampler_filter"](
+        wav_path=str(bn_192_wav),
+        input_sample_rate=48000,
+        mode="bandlimited_noise",
+    )
+    assert r_flt.metrics["mode_used"] == "bandlimited_noise"
+    assert r_flt.metrics["stopband_worst_image_db"] < -85.0
+

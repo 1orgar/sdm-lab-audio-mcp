@@ -146,6 +146,28 @@
       "input_range_vrms": 4.5,
       "enabled": false,
       "notes": "Example Hardware-in-the-Loop ADC tap after the physical DAC analog output"
+    },
+    "dsp_stage_shm_768k": {
+      "probe_id": "dsp_stage_shm_768k",
+      "source_type": "dsp_tap_shm",
+      "stage": "dsp_stage",
+      "order": 25,
+      "endpoint": "shm:///sdm_probe_upols",
+      "sample_rate": 768000,
+      "channels": 2,
+      "dtype": "float64",
+      "enabled": false,
+      "notes": "Example zero-syscall POSIX SHM ring probe (64-byte SDMP v1 header)"
+    },
+    "remote_sdm_ctl_dac": {
+      "probe_id": "remote_sdm_ctl_dac",
+      "source_type": "sdm_ctl_remote",
+      "stage": "render_device",
+      "order": 60,
+      "endpoint": "http://10.10.30.22",
+      "channels": 2,
+      "enabled": false,
+      "notes": "Example networked sdm-ctl probe inspecting remote ALSA hw_params and live ring capture"
     }
   }
 }

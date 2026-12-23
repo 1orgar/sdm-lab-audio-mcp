@@ -16,6 +16,9 @@ uv run python examples/02_shm_dsp_producer_demo.py
 
 # Example 3: Full 6-pillar DSP verification suite (glitches, log-sweep FR, IMD, SDM, grid, DoP)
 uv run python examples/03_dsp_verification_suite.py
+
+# Example 4: v0.4.0 showcase (2D TF matrix, live transitions, cross-rate RBJ FR, 20-bit R2R, LUFS/16x TP, FIR passport, batch suite)
+uv run python examples/04_roadmap_v2_showcase.py
 ```
 
 ## Generated Visual Gallery (`examples/output/`)

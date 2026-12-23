@@ -40,6 +40,7 @@ sdm-lab-audio-mcp/
 │   ├── 01_multi_probe_chain_workflow.py
 │   ├── 02_shm_dsp_producer_demo.py
 │   ├── 03_dsp_verification_suite.py
+│   ├── 04_roadmap_v2_showcase.py
 │   └── output/                           # Committed example PNG plots & sample_metrics.json
 ├── src/sdm_lab_audio_mcp/
 │   ├── __init__.py

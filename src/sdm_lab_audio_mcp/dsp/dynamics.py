@@ -227,7 +227,7 @@ def compute_dr_tt_score(signal: np.ndarray, sample_rate: float) -> float:
         sorted_pk = np.sort(peaks_b)
         ref_pk = float(sorted_pk[-2]) if sorted_pk.size >= 2 else float(sorted_pk[-1])
         if rms_20 > 1e-12 and ref_pk > 1e-12:
-            dr_channels.append(float(20.0 * np.log10(ref_pk / rms_20)))
+            dr_channels.append(max(0.0, float(20.0 * np.log10(ref_pk / rms_20))))
     return round(float(np.mean(dr_channels)), 2) if dr_channels else 0.0
 
 

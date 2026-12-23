@@ -132,7 +132,7 @@ def generate_inter_sample_peak(
 def generate_clipped_master(
     duration_s: float = 3.0,
     sample_rate: int = 48000,
-    drive_db: float = 12.0,
+    drive_db: float = 8.0,
     clip_ceiling: float = 0.999,
     include_sibilance_burst: bool = True,
     channels: int = 2,
@@ -396,7 +396,7 @@ def synthesize_and_write_stimulus(
     f_start_hz: float = 20.0,
     f_end_hz: float | None = None,
     target_dbtp: float = 3.5,
-    drive_db: float = 12.0,
+    drive_db: float = 8.0,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Synthesize a named reference stimulus and write it as a calibrated WAV file."""

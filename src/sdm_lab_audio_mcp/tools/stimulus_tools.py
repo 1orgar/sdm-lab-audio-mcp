@@ -26,7 +26,7 @@ def register_stimulus_tools(mcp: Any, state: LabState) -> None:
         f_start_hz: float = 20.0,
         f_end_hz: float | None = None,
         target_dbtp: float = 3.5,
-        drive_db: float = 12.0,
+        drive_db: float = 8.0,
         output_wav_path: str | None = None,
         seed: int = 42,
     ) -> LabResponse:

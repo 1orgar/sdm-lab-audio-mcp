@@ -40,8 +40,10 @@ jobs:
       - name: Run pytest suite
         run: uv run pytest -v
 
-      - name: Run offline DSP verification example
-        run: uv run python examples/03_dsp_verification_suite.py
+      - name: Run offline DSP verification examples
+        run: |
+          uv run python examples/03_dsp_verification_suite.py
+          uv run python examples/04_roadmap_v2_showcase.py
 
       - name: Verify MCP stdio handshake (37 tools)
         run: |
