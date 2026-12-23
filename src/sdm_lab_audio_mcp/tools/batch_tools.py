@@ -7,6 +7,7 @@ diagnostics only for failed items (keeping LLM context compact).
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -259,7 +260,8 @@ def register_batch_tools(mcp: Any, state: LabState) -> None:
         if workers <= 1 or len(items) == 1:
             raw_results = [_run_single_batch_item(it) for it in items]
         else:
-            with ProcessPoolExecutor(max_workers=workers) as ex:
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as ex:
                 raw_results = list(ex.map(_run_single_batch_item, items))
 
         elapsed_s = round(time.monotonic() - t0, 3)

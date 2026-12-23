@@ -806,6 +806,10 @@ def generate_sdmp_header_template(language: str = "c") -> dict[str, Any]:
 #ifndef SDM_PROBE_SHM_H
 #define SDM_PROBE_SHM_H
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
